@@ -1,0 +1,27 @@
+{
+  "name": "fit-app",
+  "version": "0.1.0",
+  "private": true,
+  "description": "拍照记录饮食 Web 应用（视觉AI + nutri-mcp + SQLite）",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "check": "node scripts/check-syntax.js",
+    "fetch:prebuilt": "node scripts/fetch-prebuilt.js",
+    "verify:nutri": "node scripts/verify-nutri.js",
+    "test:e2e": "node scripts/test-e2e.js",
+    "test:glm": "node scripts/test-glm.js",
+    "test:push": "node scripts/test-push.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.4.1",
+    "express": "^4.21.2",
+    "node-cron": "^3.0.3"
+  },
+  "allowScripts": {
+    "better-sqlite3@12.11.1": true
+  }
+}

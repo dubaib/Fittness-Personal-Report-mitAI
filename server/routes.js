@@ -1,0 +1,406 @@
+'use strict';
+// API 路由：登录 / 识别 / 入库 / 今日视图 / 照片访问 / 报告 / 图表
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const express = require('express');
+const config = require('./config');
+const auth = require('./auth');
+const db = require('./db');
+const vision = require('./vision');
+const nutri = require('./nutri');
+const chart = require('./chart');
+
+const router = express.Router();
+
+// ---------- 登录 ----------
+router.post('/login', express.json({ limit: '4kb' }), auth.login);
+router.post('/logout', auth.logout);
+router.get('/me', auth.me);
+
+// 健康检查（无需鉴权，供 systemd/运维探测）
+router.get('/health', async (req, res) => {
+  res.json({
+    ok: true,
+    vision: config.visionEffective,
+    nutri: await nutri.health(),
+    time: new Date().toISOString(),
+  });
+});
+
+// 趋势图 PNG：无需登录，但 URL 带 HMAC 签名（日报/周报推给钉钉后由钉钉服务器抓取）
+// sig = HMAC-SHA256(ACCESS_TOKEN, `${date}|${metric}`) 前 24 位
+router.get('/chart', async (req, res) => {
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || '')) ? String(req.query.date) : null;
+  const metric = String(req.query.metric || 'kcal');
+  const sig = String(req.query.sig || '');
+  if (!date || !sig) return res.status(400).end();
+  const expected = crypto.createHmac('sha256', config.accessToken || 'fit').update(`${date}|${metric}`).digest('hex').slice(0, 24);
+  if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) {
+    return res.status(403).end();
+  }
+  let png = null;
+  try {
+    if (metric === 'kcal') {
+      const days = [];
+      for (let i = 6; i >= 0; i--) {
+        const d = new Date(`${date}T00:00:00`);
+        d.setDate(d.getDate() - i);
+        const ds = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        days.push({ date: ds, kcal: db.dayTotals(ds).kcal });
+      }
+      png = chart.kcalChart(days, config.dailyKcalTarget);
+    } else if (/^[a-z0-9_]{1,60}$/.test(metric)) {
+      const from = new Date(`${date}T00:00:00`);
+      from.setDate(from.getDate() - 6);
+      const fromStr = `${from.getFullYear()}-${String(from.getMonth() + 1).padStart(2, '0')}-${String(from.getDate()).padStart(2, '0')}`;
+      const row = db.db.prepare(`SELECT value, date FROM metric_values WHERE metric_key = ? AND date >= ? AND date <= ? ORDER BY date`).all(metric, fromStr, date);
+      const def = db.listMetricDefs({ includeDisabled: true }).find((d) => d.key === metric);
+      png = chart.metricChart(row.map((r) => ({ date: r.date, value: r.value })), def ? def.name : metric, def ? def.unit : '');
+    }
+  } catch (err) {
+    console.error('[chart] 生成失败:', err.message);
+  }
+  if (!png) return res.status(404).end();
+  res.setHeader('Content-Type', 'image/png');
+  res.setHeader('Cache-Control', 'private, max-age=600');
+  res.end(png);
+});
+
+// 以下全部需要口令
+router.use(auth.requireAuth);
+
+// ---------- 拍照识别：保存照片 -> 视觉识别 -> nutri-mcp 逐项查热量 ----------
+router.post('/analyze', express.raw({ type: () => true, limit: '12mb' }), async (req, res) => {
+  const buf = Buffer.isBuffer(req.body) ? req.body : null;
+  if (!buf || buf.length < 100) {
+    return res.status(400).json({ ok: false, error: '缺少图片数据' });
+  }
+  if (buf.length > 12 * 1024 * 1024) {
+    return res.status(413).json({ ok: false, error: '图片过大（应在前端压缩到 ≤1920px）' });
+  }
+  const mime = vision.detectMime(buf);
+  if (mime === 'image/jpeg' && !(buf[0] === 0xff && buf[1] === 0xd8)) {
+    return res.status(400).json({ ok: false, error: '仅支持 JPEG/PNG/WebP 图片' });
+  }
+
+  // 1. 保存照片（先落盘：保存餐记录时直接引用，避免二次上传）
+  const now = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  const day = `${now.getFullYear()}-${p(now.getMonth() + 1)}`;
+  const stamp = `${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}-${p(now.getHours())}${p(now.getMinutes())}${p(now.getSeconds())}`;
+  const rand = Math.random().toString(36).slice(2, 8);
+  const ext = mime === 'image/png' ? '.png' : mime === 'image/webp' ? '.webp' : '.jpg';
+  const relPath = `photos/${day}/${stamp}-${rand}${ext}`;
+  const absPath = path.join(config.root, relPath);
+  fs.mkdirSync(path.dirname(absPath), { recursive: true });
+  fs.writeFileSync(absPath, buf);
+
+  try {
+    // 2. 视觉识别
+    const v = await vision.analyzeImage(buf, mime);
+    // 3. 逐项并行查 nutri-mcp：中文名优先，英文名兜底（国际数据库英文覆盖更好）；
+    //    都搜不到时回退视觉估计，并把整份估计值反推为每100g基准使宏量营养素可随分量缩放
+    const enriched = await Promise.all(v.items.map(async (item) => {
+      let hit = await nutri.lookupFood(item.name).catch(() => ({ ok: false }));
+      if (!(hit.ok && hit.product) && item.name_en) {
+        const hitEn = await nutri.lookupFood(item.name_en).catch(() => ({ ok: false }));
+        if (hitEn.ok && hitEn.product) hit = hitEn;
+      }
+      if (hit.ok && hit.product) {
+        const pr = hit.product;
+        return {
+          name: item.name,
+          matched_name: pr.name,
+          portion_g: item.portion_g,
+          kcal_per_100g: pr.kcal100,
+          protein_per_100g: pr.protein100,
+          fat_per_100g: pr.fat100,
+          carb_per_100g: pr.carb100,
+          kcal: Math.round(((pr.kcal100 * item.portion_g) / 100) * 10) / 10,
+          source: 'off',
+          source_detail: `${pr.name}${pr.brand ? ` (${pr.brand})` : ''} #${pr.barcode}`,
+          confidence: item.confidence,
+          note: item.note,
+        };
+      }
+      const r100 = (x) => (item.portion_g > 0 ? Math.round((((x || 0) * 100) / item.portion_g) * 10) / 10 : 0);
+      return {
+        name: item.name,
+        portion_g: item.portion_g,
+        kcal_per_100g: r100(item.kcal_estimate),
+        protein_per_100g: r100(item.protein_g),
+        fat_per_100g: r100(item.fat_g),
+        carb_per_100g: r100(item.carb_g),
+        kcal: item.kcal_estimate, // 视觉整份估计
+        source: 'vision',
+        source_detail: '',
+        confidence: item.confidence,
+        note: item.note,
+      };
+    }));
+
+    const totals = enriched.reduce(
+      (acc, it) => ({
+        kcal: Math.round((acc.kcal + (Number(it.kcal) || 0)) * 10) / 10,
+        protein: Math.round((acc.protein + ((Number(it.protein_per_100g) || 0) * it.portion_g / 100)) * 10) / 10,
+        fat: Math.round((acc.fat + ((Number(it.fat_per_100g) || 0) * it.portion_g / 100)) * 10) / 10,
+        carbs: Math.round((acc.carbs + ((Number(it.carb_per_100g) || 0) * it.portion_g / 100)) * 10) / 10,
+      }),
+      { kcal: 0, protein: 0, fat: 0, carbs: 0 },
+    );
+
+    res.json({
+      ok: true,
+      photo_token: relPath,
+      meal_type_guess: v.meal_type_guess,
+      items: enriched,
+      totals,
+    });
+  } catch (err) {
+    fs.unlink(absPath, () => {}); // 识别失败不留孤儿照片
+    res.status(500).json({ ok: false, error: `识别失败: ${err.message}` });
+  }
+});
+
+// ---------- 保存餐记录（含用户修正后的分量） ----------
+router.post('/meals', express.json({ limit: '256kb' }), (req, res) => {
+  const b = req.body || {};
+  if (!Array.isArray(b.items) || b.items.length === 0) {
+    return res.status(400).json({ ok: false, error: 'items 不能为空' });
+  }
+  // photo_token 只允许 photos/ 下的安全相对路径，且文件须真实存在
+  let photoPath = null;
+  if (typeof b.photo_token === 'string' && /^photos\/\d{4}-\d{2}\/[\w.-]+\.(jpg|png|webp)$/.test(b.photo_token)) {
+    const abs = path.join(config.root, b.photo_token);
+    if (abs.startsWith(path.join(config.root, 'photos')) && fs.existsSync(abs)) {
+      photoPath = b.photo_token;
+    }
+  }
+  const id = db.createMeal({
+    eaten_at: b.eaten_at,
+    meal_type: b.meal_type,
+    photo_path: photoPath,
+    vision_json: b.vision_json ? String(b.vision_json).slice(0, 20000) : null,
+    notes: b.notes,
+    items: b.items,
+  });
+  res.json({ ok: true, id, totals: (() => { const m = db.getMeal(id); return { kcal: m.total_kcal, protein: m.total_protein, fat: m.total_fat, carbs: m.total_carbs }; })() });
+});
+
+// ---------- 今日视图 ----------
+router.get('/today', (req, res) => {
+  let date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || '')) ? String(req.query.date) : null;
+  if (!date) {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    date = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; // 服务器本地日期
+  }
+  const meals = db.listMealsByDate(date).map((m) => {
+    const items = db.mealItemsFor(m.id).map((it) => ({
+      name: it.name, portion_g: it.portion_g, kcal: it.kcal, source: it.source, user_adjusted: !!it.user_adjusted,
+    }));
+    return {
+      id: m.id,
+      eaten_at: m.eaten_at,
+      meal_type: m.meal_type,
+      photo_path: m.photo_path,
+      notes: m.notes,
+      total_kcal: m.total_kcal,
+      total_protein: m.total_protein,
+      total_fat: m.total_fat,
+      total_carbs: m.total_carbs,
+      items,
+    };
+  });
+  const totals = db.dayTotals(date);
+  res.json({ ok: true, date, meals, totals, target: { kcal: config.dailyKcalTarget } });
+});
+
+// ---------- 单餐详情 / 分量修正 / 删除 ----------
+router.get('/meals/:id', (req, res) => {
+  const meal = db.getMeal(Number(req.params.id));
+  if (!meal) return res.status(404).json({ ok: false, error: '记录不存在' });
+  res.json({ ok: true, meal });
+});
+
+router.patch('/meals/:id/items/:itemId', express.json({ limit: '8kb' }), (req, res) => {
+  const portion = Number(req.body && req.body.portion_g);
+  if (!Number.isFinite(portion) || portion < 0 || portion > 10000) {
+    return res.status(400).json({ ok: false, error: 'portion_g 需为 0~10000 的数字' });
+  }
+  const updated = db.updateItemPortion(Number(req.params.itemId), portion);
+  if (!updated) return res.status(404).json({ ok: false, error: '条目不存在' });
+  const meal = db.getMeal(updated.meal_id);
+  res.json({
+    ok: true,
+    item: updated,
+    totals: { kcal: meal.total_kcal, protein: meal.total_protein, fat: meal.total_fat, carbs: meal.total_carbs },
+  });
+});
+
+router.delete('/meals/:id', (req, res) => {
+  const photoPath = db.deleteMeal(Number(req.params.id));
+  if (photoPath === null) return res.status(404).json({ ok: false, error: '记录不存在' });
+  if (photoPath) {
+    const abs = path.join(config.root, photoPath);
+    if (abs.startsWith(path.join(config.root, 'photos'))) fs.unlink(abs, () => {});
+  }
+  res.json({ ok: true });
+});
+
+// ---------- 运动/健康指标（自定义类型 + 每日数值 + 沿用规则） ----------
+router.get('/metrics', (req, res) => {
+  const date = localDateStr();
+  const includeDisabled = req.query.include_disabled === '1';
+  const defs = db.listMetricDefs({ includeDisabled });
+  const today = db.getDayValues(date);
+  // 各指标最近一次历史值（供"上次值"提示）
+  const latestStmt = db.db.prepare(`SELECT date, value FROM metric_values
+                                    WHERE metric_key = ? AND date <= ? ORDER BY date DESC LIMIT 1`);
+  const metrics = defs.map((d) => {
+    const latest = latestStmt.get(d.key, date);
+    return {
+      key: d.key, name: d.name, unit: d.unit, category: d.category,
+      decimals: d.decimals, sort_order: d.sort_order, enabled: !!d.enabled,
+      today_value: today[d.key] !== undefined ? today[d.key] : null,
+      latest: latest ? { date: latest.date, value: latest.value } : null,
+    };
+  });
+  res.json({ ok: true, date, metrics });
+});
+
+router.post('/metrics/defs', express.json({ limit: '8kb' }), (req, res) => {
+  const { name, unit, category } = req.body || {};
+  const created = db.createMetricDef({ name, unit, category });
+  if (!created) return res.status(400).json({ ok: false, error: '指标名不能为空' });
+  res.json({ ok: true, metric: created });
+});
+
+router.patch('/metrics/defs/:key', express.json({ limit: '8kb' }), (req, res) => {
+  const { name, unit, enabled } = req.body || {};
+  const updated = db.updateMetricDef(String(req.params.key), { name, unit, enabled });
+  if (!updated) return res.status(404).json({ ok: false, error: '指标不存在' });
+  res.json({ ok: true, metric: updated });
+});
+
+router.delete('/metrics/defs/:key', (req, res) => {
+  const removed = db.deleteMetricDef(String(req.params.key)); // 级联删除历史数值
+  if (!removed) return res.status(404).json({ ok: false, error: '指标不存在' });
+  res.json({ ok: true });
+});
+
+// 批量保存某日数值（重复保存 = 覆盖）
+router.post('/metrics/values', express.json({ limit: '64kb' }), (req, res) => {
+  const { date, values } = req.body || {};
+  const d = /^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) ? String(date) : null;
+  if (!d) return res.status(400).json({ ok: false, error: 'date 需为 YYYY-MM-DD' });
+  if (!values || typeof values !== 'object' || Array.isArray(values)) {
+    return res.status(400).json({ ok: false, error: 'values 需为 {指标key: 数值} 对象' });
+  }
+  const r = db.upsertMetricValues(d, values);
+  res.json({ ok: true, date: d, saved: r.saved });
+});
+
+// 某日原始值 + 各指标当日有效值（含沿用）
+router.get('/metrics/day', (req, res) => {
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || '')) ? String(req.query.date) : localDateStr();
+  res.json({ ok: true, date, values: db.getDayValues(date), effective: db.getEffectiveValues(date) });
+});
+
+// 分析口径（阶段3 日报/周报直接消费）：每指标当日有效值 + 是否沿用 + 距今天数
+router.get('/metrics/summary', (req, res) => {
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || '')) ? String(req.query.date) : localDateStr();
+  res.json({ ok: true, date, metrics: db.getEffectiveValues(date) });
+});
+
+function localDateStr() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+// ---------- 运动详情（自由文本 + 截图） ----------
+// 上传运动截图/照片：仅存储 + 视觉提取运动信息（不入餐库）
+router.post('/exercise/photo', express.raw({ type: () => true, limit: '12mb' }), async (req, res) => {
+  const buf = Buffer.isBuffer(req.body) ? req.body : null;
+  if (!buf || buf.length < 100) return res.status(400).json({ ok: false, error: '缺少图片数据' });
+  const mime = vision.detectMime(buf);
+  const now = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  const day = `${now.getFullYear()}-${p(now.getMonth() + 1)}`;
+  const stamp = `${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}-${p(now.getHours())}${p(now.getMinutes())}${p(now.getSeconds())}`;
+  const rand = Math.random().toString(36).slice(2, 8);
+  const ext = mime === 'image/png' ? '.png' : mime === 'image/webp' ? '.webp' : '.jpg';
+  const relPath = `photos/exercise/${day}/${stamp}-${rand}${ext}`;
+  const absPath = path.join(config.root, relPath);
+  fs.mkdirSync(path.dirname(absPath), { recursive: true });
+  fs.writeFileSync(absPath, buf);
+  try {
+    const info = await vision.analyzeExerciseImage(buf, mime);
+    res.json({ ok: true, photo_token: relPath, summary: info.summary, minutes: info.minutes, kcal: info.kcal });
+  } catch (err) {
+    fs.unlink(absPath, () => {});
+    res.status(500).json({ ok: false, error: `运动截图识别失败: ${err.message}` });
+  }
+});
+
+// 保存某日运动详情（覆盖式）
+router.post('/exercise/log', express.json({ limit: '32kb' }), (req, res) => {
+  const b = req.body || {};
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(b.date || '')) ? String(b.date) : null;
+  if (!date) return res.status(400).json({ ok: false, error: 'date 需为 YYYY-MM-DD' });
+  const photos = (Array.isArray(b.photos) ? b.photos : []).filter((p) =>
+    p && typeof p.token === 'string' && /^photos\/exercise\/\d{4}-\d{2}\/[\w.-]+\.(jpg|png|webp)$/.test(p.token)
+    && fs.existsSync(path.join(config.root, p.token)));
+  const saved = db.saveDailyNotes(date, { exercise_notes: b.notes, photos });
+  res.json({ ok: true, log: saved });
+});
+
+router.get('/exercise/log', (req, res) => {
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || '')) ? String(req.query.date) : localDateStr();
+  res.json({ ok: true, log: db.getDailyNotes(date) });
+});
+
+// ---------- 报告（阶段3）：数据透明输出 + 手动触发 ----------
+const report = require('./report');
+
+// 报告用的数据拼装（与日报同源，便于核对"AI 看到了什么"）
+router.get('/report/data', (req, res) => {
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || '')) ? String(req.query.date) : null;
+  res.json({ ok: true, daily: report.buildDailyData(date), weekly: report.buildWeeklyData() });
+});
+
+// 手动推送今日日报（可选 date，供补发/测试）
+router.post('/report/daily', express.json({ limit: '4kb' }), async (req, res) => {
+  const r = await report.pushDailyReport(req.body && req.body.date);
+  res.json(r);
+});
+
+// 手动推送本周周报
+router.post('/report/weekly', async (req, res) => {
+  const r = await report.pushWeeklyReport();
+  res.json(r);
+});
+
+// 手动推送晨间建议（测试用；定时任务每天 7:00 自动执行）
+router.post('/report/morning', async (req, res) => {
+  const r = await report.pushMorningReport();
+  res.json(r);
+});
+
+// ---------- 照片访问（鉴权 + 不可变缓存；含运动截图 photos/exercise/） ----------
+router.get(/^\/photos\/(exercise\/)?(\d{4}-\d{2})\/([\w.-]+)$/, (req, res) => {
+  const segs = req.params[0] ? ['exercise', req.params[1], req.params[2]] : [req.params[1], req.params[2]];
+  const abs = path.join(config.photoDir, ...segs);
+  if (!abs.startsWith(config.photoDir) || !fs.existsSync(abs)) {
+    return res.status(404).end();
+  }
+  const ext = path.extname(abs).toLowerCase();
+  const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+  res.setHeader('Content-Type', mime);
+  res.setHeader('Cache-Control', 'private, max-age=2592000, immutable');
+  res.sendFile(abs);
+});
+
+module.exports = router;

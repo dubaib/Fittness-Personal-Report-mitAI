@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#1f2937">
+  <link rel="manifest" href="manifest.json">
+  <title>饮食记录</title>
+  <link rel="stylesheet" href="style.css?v=5">
+</head>
+<body>
+  <header class="topbar">
+    <h1>饮食记录</h1>
+    <span id="connBadge" class="badge-dot" title="服务状态">·</span>
+  </header>
+
+  <main>
+    <!-- 登录 -->
+    <section id="loginCard" class="card hidden">
+      <h2>请输入访问口令</h2>
+      <form id="loginForm">
+        <input type="password" id="tokenInput" autocomplete="current-password" placeholder="访问口令" autofocus>
+        <button type="submit" id="loginBtn" class="primary">进入</button>
+      </form>
+      <p class="err" id="loginErr"></p>
+    </section>
+
+    <div id="appBody" class="hidden">
+      <!-- 拍照上传 -->
+      <section class="card">
+        <div class="camera-box" id="cameraBox">
+          <input type="file" accept="image/*" capture="environment" id="cameraInput" hidden>
+          <input type="file" accept="image/*" id="albumInput" hidden>
+          <div id="previewWrap" class="hidden"><img id="preview" alt="照片预览"></div>
+          <div id="cameraActions" class="camera-actions">
+            <label class="cam-btn" for="cameraInput">&#128247; 拍照</label>
+            <label class="cam-btn" for="albumInput">&#128449; 从相册选择</label>
+          </div>
+        </div>
+        <div class="status" id="uploadStatus"></div>
+      </section>
+
+      <!-- 识别结果修正 -->
+      <section id="editorCard" class="card hidden">
+        <h2>识别结果 <small>（可修正分量后保存）</small></h2>
+        <div class="row">
+          <select id="mealType" aria-label="餐次">
+            <option value="breakfast">早餐</option>
+            <option value="lunch">午餐</option>
+            <option value="dinner">晚餐</option>
+            <option value="snack">加餐</option>
+            <option value="other">其他</option>
+          </select>
+          <input type="datetime-local" id="eatenAt" aria-label="用餐时间">
+        </div>
+        <div id="itemList"></div>
+        <div class="totals" id="editorTotals"></div>
+        <input type="text" id="notes" placeholder="备注（可选）" maxlength="200">
+        <div class="btn-row">
+          <button id="saveBtn" class="primary">保存这一餐</button>
+          <button id="cancelBtn" type="button">取消</button>
+        </div>
+      </section>
+
+      <!-- 今日视图 -->
+      <section class="card">
+        <h2>今日摄入 <span id="todayDate" class="muted"></span></h2>
+        <div class="progress"><div id="kcalBar" class="kcal-bar"></div></div>
+        <div class="day-totals" id="dayTotals">加载中…</div>
+        <div id="mealList"></div>
+      </section>
+
+      <!-- 运动/健康数值 -->
+      <section class="card">
+        <h2>运动 · 健康数值 <span id="metricDate" class="muted"></span></h2>
+        <div id="metricList"><p class="muted">加载中…</p></div>
+        <div class="ex-block">
+          <div class="m-label"><b>运动详情</b> <span class="muted small">（自由记录，供晨间/晚间分析引用）</span></div>
+          <textarea id="exerciseNotes" placeholder="例：今晚动感单车 1 小时，阻力中高，出汗很多" maxlength="1000"></textarea>
+          <div class="ex-actions">
+            <label class="ex-photo-btn" for="exercisePhotoInput">📷 传运动截图/照片</label>
+            <input type="file" accept="image/*" id="exercisePhotoInput" hidden>
+          </div>
+          <div id="exercisePhotoList"></div>
+          <div class="status" id="exerciseStatus"></div>
+        </div>
+        <div class="status" id="metricStatus"></div>
+        <button id="metricSaveBtn" class="primary">保存今日数值</button>
+        <details class="metric-manage">
+          <summary>管理指标（新增 / 停用 / 删除）</summary>
+          <div id="metricManage"></div>
+          <div class="row metric-add-row">
+            <input type="text" id="newMetricName" placeholder="指标名，如：尿酸、腰围" maxlength="30">
+            <input type="text" id="newMetricUnit" placeholder="单位" maxlength="10">
+          </div>
+          <button id="metricAddBtn" type="button" class="secondary">添加指标</button>
+        </details>
+        <p class="muted small" style="margin:8px 0 0">当天没填的指标，晚间分析自动沿用最近一次数值。</p>
+      </section>
+
+      <p class="disclaimer">热量由 AI 视觉估算（±20&ndash;30%），仅供参考，不构成医疗建议。</p>
+    </div>
+  </main>
+
+  <script src="app.js?v=5"></script>
+</body>
+</html>
