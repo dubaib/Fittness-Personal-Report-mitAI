@@ -101,7 +101,18 @@ router.post('/analyze', express.raw({ type: () => true, limit: '12mb' }), async 
     const v = await vision.analyzeImage(buf, mime);
     // 3. 逐项并行查 nutri-mcp：中文名优先，英文名兜底（国际数据库英文覆盖更好）；
     //    都搜不到时回退视觉估计，并把整份估计值反推为每100g基准使宏量营养素可随分量缩放
-    const enriched = await Promise.all(v.items.map(async (item) => {
+    //    修正反哺：该菜名有足够历史修正样本时，先把视觉估计按历史比例缩放
+    const enriched = await Promise.all(v.items.map(async (rawItem) => {
+      const cal = db.getCalibration(rawItem.name);
+      const ratio = cal ? cal.ratio : 1;
+      const item = ratio !== 1 ? {
+        ...rawItem,
+        portion_g: Math.round(rawItem.portion_g * ratio),
+        kcal_estimate: Math.round((rawItem.kcal_estimate || 0) * ratio),
+        protein_g: Math.round((rawItem.protein_g || 0) * ratio),
+        fat_g: Math.round((rawItem.fat_g || 0) * ratio),
+        carb_g: Math.round((rawItem.carb_g || 0) * ratio),
+      } : rawItem;
       let hit = await nutri.lookupFood(item.name).catch(() => ({ ok: false }));
       if (!(hit.ok && hit.product) && item.name_en) {
         const hitEn = await nutri.lookupFood(item.name_en).catch(() => ({ ok: false }));
@@ -122,6 +133,7 @@ router.post('/analyze', express.raw({ type: () => true, limit: '12mb' }), async 
           source_detail: `${pr.name}${pr.brand ? ` (${pr.brand})` : ''} #${pr.barcode}`,
           confidence: item.confidence,
           note: item.note,
+          calibration: cal,
         };
       }
       const r100 = (x) => (item.portion_g > 0 ? Math.round((((x || 0) * 100) / item.portion_g) * 10) / 10 : 0);
@@ -137,6 +149,7 @@ router.post('/analyze', express.raw({ type: () => true, limit: '12mb' }), async 
         source_detail: '',
         confidence: item.confidence,
         note: item.note,
+        calibration: cal,
       };
     }));
 
@@ -185,7 +198,21 @@ router.post('/meals', express.json({ limit: '256kb' }), (req, res) => {
     notes: b.notes,
     items: b.items,
   });
+  // 修正反哺：采集"AI 原始估计 vs 用户修正"样本（前端随条目带 ai_portion_g）
+  for (const it of b.items) {
+    if (it && it.user_adjusted && Number(it.ai_portion_g) > 0) {
+      db.recordCalibration(it.name, Number(it.ai_portion_g), Number(it.portion_g));
+    }
+  }
   res.json({ ok: true, id, totals: (() => { const m = db.getMeal(id); return { kcal: m.total_kcal, protein: m.total_protein, fat: m.total_fat, carbs: m.total_carbs }; })() });
+});
+
+// ---------- 修正反哺透明接口 ----------
+router.delete('/calibrations/:name', (req, res) => {
+  res.json({ ok: db.resetCalibration(decodeURIComponent(req.params.name)) });
+});
+router.get('/calibrations', (req, res) => {
+  res.json({ ok: true, calibrations: db.listCalibrations() });
 });
 
 // ---------- 今日视图 ----------
@@ -241,7 +268,8 @@ router.patch('/meals/:id/items/:itemId', express.json({ limit: '8kb' }), (req, r
 
 router.delete('/meals/:id', (req, res) => {
   const photoPath = db.deleteMeal(Number(req.params.id));
-  if (photoPath === null) return res.status(404).json({ ok: false, error: '记录不存在' });
+  // db.deleteMeal: 找不到返回 false；找到返回 photo_path（可能为 null=无照片）
+  if (photoPath === false) return res.status(404).json({ ok: false, error: '记录不存在' });
   if (photoPath) {
     const abs = path.join(config.root, photoPath);
     if (abs.startsWith(path.join(config.root, 'photos'))) fs.unlink(abs, () => {});
@@ -387,6 +415,49 @@ router.post('/report/weekly', async (req, res) => {
 router.post('/report/morning', async (req, res) => {
   const r = await report.pushMorningReport();
   res.json(r);
+});
+
+// ---------- 报告存档与趋势（透明 + 前端历史页用） ----------
+router.get('/reports', (req, res) => {
+  res.json({ ok: true, reports: db.listReports(30) });
+});
+
+router.get('/reports/:id', (req, res) => {
+  const r = db.getReport(Number(req.params.id));
+  if (!r) return res.status(404).json({ ok: false, error: '报告不存在' });
+  res.json({ ok: true, report: r });
+});
+
+// 前端历史页：返回签名图表 URL + 数据点（7 日窗口）
+router.get('/trend', (req, res) => {
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || '')) ? String(req.query.date) : localDateStr();
+  const metric = String(req.query.metric || 'kcal');
+  let name = '热量'; let unit = '千卡'; let points = [];
+  if (metric === 'kcal') {
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date(`${date}T00:00:00`);
+      d.setDate(d.getDate() - i);
+      const ds = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      points.push({ date: ds, value: db.dayTotals(ds).kcal });
+    }
+  } else if (/^[a-z0-9_]{1,60}$/.test(metric)) {
+    const def = db.listMetricDefs({ includeDisabled: true }).find((d) => d.key === metric);
+    if (!def) return res.status(404).json({ ok: false, error: '指标不存在' });
+    name = def.name; unit = def.unit;
+    const from = new Date(`${date}T00:00:00`);
+    from.setDate(from.getDate() - 6);
+    const fromStr = `${from.getFullYear()}-${String(from.getMonth() + 1).padStart(2, '0')}-${String(from.getDate()).padStart(2, '0')}`;
+    points = db.db.prepare('SELECT date, value FROM metric_values WHERE metric_key = ? AND date >= ? AND date <= ? ORDER BY date')
+      .all(metric, fromStr, date)
+      .map((r) => ({ date: r.date, value: r.value }));
+  } else {
+    return res.status(400).json({ ok: false, error: 'metric 非法' });
+  }
+  const sig = crypto.createHmac('sha256', config.accessToken || 'fit').update(`${date}|${metric}`).digest('hex').slice(0, 24);
+  res.json({
+    ok: true, metric, name, unit, date, points,
+    url: `${config.publicBaseUrl}/api/chart?date=${date}&metric=${metric}&sig=${sig}`,
+  });
 });
 
 // ---------- 照片访问（鉴权 + 不可变缓存；含运动截图 photos/exercise/） ----------

@@ -17,6 +17,7 @@ const TIME_GUARD = '硬性约束：只提供一般性饮食/运动/作息建议�
 
 const DAILY_SYSTEM = `你是用户的私人饮食与健康教练，负责每晚生成当日回顾。
 ${TIME_GUARD}
+你每晚都会生成报告，近期历史会提供给你：必须与之前的建议衔接（之前建议了什么、执行得如何可点评），不要重复前几天说过的话，也不要自相矛盾。
 结构（总长 ≤ 320 字）：
 **总览** —— 2~3 句，必须引用具体数字（总热量 vs 目标、蛋白/脂肪/碳水、运动/睡眠/体重等当天有的数据）
 **问题与批评** —— 点出 1~2 个具体问题（没数据支撑就不要编造）；全天记录规范就明确表扬
@@ -24,10 +25,18 @@ ${TIME_GUARD}
 
 const WEEKLY_SYSTEM = `你是用户的私人饮食与健康教练，负责每周日晚生成本周回顾与下周计划。
 ${TIME_GUARD}
+你每周都会生成周报，历史记录会提供给你：趋势判断要与上周周报结论衔接，上周计划的执行情况要点评，下周计划不要照抄上周。
 结构（总长 ≤ 480 字）：
 **本周总览** —— 有记录的天数、平均热量 vs 目标、达标天数、宏量结构倾向（引用数字）
 **趋势与批评** —— 体重/尿酸/步数/睡眠等指标的首尾变化方向（用数字说话，没有数据或沿用旧值过多要明确指出）
 **下周计划** —— 2~3 条具体可执行动作（含热量目标区间、运动频次、需补测的指标）`;
+
+// 报告连续性记忆：拼装近期历史文本块（供 prompt 注入，衔接不重复）
+function historyBlock(entries) {
+  if (!entries || !entries.length) return '';
+  const lines = entries.map((r) => `【${r.date}】\n${r.markdown}`).join('\n---\n');
+  return `\n\n你的近期报告历史（供衔接参考，不要照抄）：\n${lines}`;
+}
 
 function localDateStr(d = new Date()) {
   const p = (n) => String(n).padStart(2, '0');
@@ -115,8 +124,9 @@ function buildWeeklyData() {
 // ---------- 报告生成 ----------
 async function generateDailyReport(dateStr) {
   const data = buildDailyData(dateStr);
+  const history = historyBlock(db.recentReports('daily', 2, 350).concat(db.recentReports('morning', 1, 250)));
   const user = `今天是 ${data.date}。用户当天数据(JSON)：
-${JSON.stringify(data)}
+${JSON.stringify(data)}${history}
 请按系统要求生成今日回顾。注意：metrics 中 carry_forward=true 表示该值是沿用旧值（stale_days=距今天数），不要当成今天的成就或问题来点评。`;
   const text = await glm.chatText(DAILY_SYSTEM, user);
   return { markdown: `## 🌙 今日回顾（日报）\n\n${text}`, data };
@@ -124,8 +134,9 @@ ${JSON.stringify(data)}
 
 async function generateWeeklyReport() {
   const data = buildWeeklyData();
+  const history = historyBlock(db.recentReports('weekly', 1, 500).concat(db.recentReports('daily', 2, 300)));
   const user = `本周（${data.range}）数据(JSON)：
-${JSON.stringify(data)}
+${JSON.stringify(data)}${history}
 请按系统要求生成周报。stats 里已算好平均热量/达标天数可直接引用；metrics 中各指标的 points 若不足 3 个数据点，说明记录太少，要在趋势部分明确指出并要求补测。`;
   const text = await glm.chatText(WEEKLY_SYSTEM, user);
   return { markdown: `## 📊 饮食周报（${data.range}）\n\n${text}`, data };
@@ -134,6 +145,7 @@ ${JSON.stringify(data)}
 // ---------- 晨间建议（每天 7:00） ----------
 const MORNING_SYSTEM = `你是用户的私人饮食与健康教练，负责每天早上给出"今天怎么做"的建议。
 硬性约束：只提供一般性饮食/运动/作息建议，不做任何医疗诊断或治疗方案；尿酸、血压等数值只做趋势描述与生活习惯建议，异常值建议咨询医生。输出简体中文 markdown，总长 ≤ 260 字，语气积极、直接。
+你每天早上都会生成晨间建议，昨晚日报也会提供给你：今天的建议要与昨晚回顾衔接（昨晚批评的问题今天给出具体做法；昨晚的"明日建议"今天落实得如何，用数据说话），不要与昨晚内容机械重复。
 结构：
 **今日运动建议** —— 结合最近 3 天运动记录：连续力量/高强度则建议今天有氧或主动恢复；完全没记录则给 15~30 分钟的入门建议并提醒当晚记录
 **饮食注意** —— 结合尿酸/体重/睡眠等指标，给 1~2 条具体到"今天吃什么、少碰什么"的建议
@@ -162,8 +174,9 @@ function buildMorningData() {
 
 async function generateMorningReport() {
   const data = buildMorningData();
+  const history = historyBlock(db.recentReports('daily', 1, 350).concat(db.recentReports('morning', 1, 200)));
   const user = `今天是 ${data.date}（${data.weekday}）。用户数据(JSON)：
-${JSON.stringify(data)}
+${JSON.stringify(data)}${history}
 请生成今日晨间建议。重点不是评价昨天，而是回答"今天该怎么练、怎么吃"；exercise 为空说明最近没有运动记录；metrics 中 carry_forward=true 表示沿用旧值，stale_days 大则提醒补测。`;
   const text = await glm.chatText(MORNING_SYSTEM, user);
   return { markdown: `## ☀️ 今日建议（晨间）\n\n${text}`, data };
@@ -186,6 +199,7 @@ async function pushMorningReport() {
         + (d.exercise.length ? `- 运动记录：${d.exercise.map((x) => `${x.date.slice(5)} ${x.notes || x.photo_summaries.join(';')}`).join('、')}\n` : '- 最近 3 天没有运动记录\n')
         + (d.metrics.length ? `- 指标：${d.metrics.map((m) => `${m.name} ${m.value}${m.unit}${m.carry_forward ? `（沿用${m.stale_days}天前）` : ''}`).join('、')}\n` : '');
     }
+    db.saveReport('morning', localDateStr(), md, source); // 存档：支撑报告连续性记忆
     const r = await push.sendMarkdown(md);
     console.log(`[report] 晨间建议推送（${source}）：${r.ok ? '成功' : `失败 ${r.error}`}`);
     return { ok: r.ok, error: r.error, source };
@@ -215,6 +229,7 @@ async function pushDailyReport(dateStr) {
         + `- 记录 ${d.diet.meals.length} 餐：${d.diet.meals.map((m) => `${m.type} ${m.kcal}千卡`).join('、') || '今天还没有记录'}\n`
         + (d.metrics.length ? `- 指标：${d.metrics.map((m) => `${m.name} ${m.value}${m.unit}${m.carry_forward ? `（沿用${m.stale_days}天前）` : ''}`).join('、')}\n` : '');
     }
+    db.saveReport('daily', date, md, source); // 存档：支撑报告连续性记忆
     const r = await push.sendMarkdown(md);
     console.log(`[report] 日报推送（${date}，${source}）：${r.ok ? '成功' : `失败 ${r.error}`}`);
     // 附：近 7 日热量趋势图卡片（虚线=目标，红色柱=超标）
@@ -253,6 +268,7 @@ async function pushWeeklyReport() {
         + `- 统计：记录 ${d.stats.days_recorded} 天，平均 ${d.stats.avg_kcal} 千卡，达标 ${d.stats.days_within_target} 天\n`
         + lines;
     }
+    db.saveReport('weekly', localDateStr(), md, source); // 存档：支撑报告连续性记忆
     const r = await push.sendMarkdown(md);
     console.log(`[report] 周报推送（${source}）：${r.ok ? '成功' : `失败 ${r.error}`}`);
     // 附：热量趋势 + 有足够数据点的指标折线（优先体重、尿酸），最多 2 张

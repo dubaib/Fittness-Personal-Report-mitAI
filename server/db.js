@@ -85,6 +85,27 @@ CREATE TABLE IF NOT EXISTS daily_notes (
   photo_summaries TEXT NOT NULL DEFAULT '[]',    -- JSON 数组：每张截图的视觉提取摘要
   updated_at      TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
+
+-- 修正反哺：按菜名聚合"AI 原始估计 vs 用户修正"，识别时缩放新估计
+CREATE TABLE IF NOT EXISTS calibrations (
+  name       TEXT PRIMARY KEY,                -- 菜名（trim 后）
+  samples    INTEGER NOT NULL DEFAULT 0,      -- 有效修正样本数
+  sum_ai     REAL NOT NULL DEFAULT 0,         -- AI 原始克数累计
+  sum_user   REAL NOT NULL DEFAULT 0,         -- 用户修正后克数累计
+  updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+
+-- 报告存档：支撑"报告连续性记忆"（新报告生成时注入近期报告，衔接不重复）
+CREATE TABLE IF NOT EXISTS reports (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  type       TEXT NOT NULL,                   -- daily|weekly|morning
+  date       TEXT NOT NULL,                   -- 'YYYY-MM-DD'
+  markdown   TEXT NOT NULL,
+  source     TEXT NOT NULL DEFAULT 'AI 生成', -- 'AI 生成' | '原始数据（AI 生成失败）'
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_reports_type_date ON reports(type, date);
 `);
 
 // ---- 数值清洗：任何非有限数都归 0，防 NaN 污染（交接文档教训 #3） ----
@@ -447,6 +468,78 @@ function recentDailyNotes(fromDate, toDate) {
   return rows.map((r) => getDailyNotes(r.date)).filter((n) => n && (n.exercise_notes || n.photos.length));
 }
 
+// ============ 修正反哺（校准） ============
+const CALIB_MIN_SAMPLES = 3;   // 样本数下限，少于该值不应用
+const CALIB_RATIO_MIN = 0.5;   // 比例夹取下限
+const CALIB_RATIO_MAX = 2.0;   // 比例夹取上限
+
+// 记录一次有效修正（用户改了分量且与 AI 原始估计差 ≥5%）
+function recordCalibration(name, aiPortion, userPortion) {
+  const norm = String(name || '').trim().slice(0, 60);
+  const ai = fin(aiPortion); const user = fin(userPortion);
+  if (!norm || ai <= 0 || user <= 0) return;
+  if (Math.abs(user - ai) / ai < 0.05) return; // 微调不算
+  db.prepare(`
+    INSERT INTO calibrations (name, samples, sum_ai, sum_user)
+    VALUES (?, 1, ?, ?)
+    ON CONFLICT(name) DO UPDATE SET samples = samples + 1,
+        sum_ai = sum_ai + excluded.sum_ai, sum_user = sum_user + excluded.sum_user,
+        updated_at = datetime('now','localtime')
+  `).run(norm, ai, user);
+}
+
+// 查询某菜名的校准比例（样本足够时返回 {ratio, samples}，否则 null）
+function getCalibration(name) {
+  const norm = String(name || '').trim().slice(0, 60);
+  if (!norm) return null;
+  const row = db.prepare('SELECT samples, sum_ai, sum_user FROM calibrations WHERE name = ?').get(norm);
+  if (!row || row.samples < CALIB_MIN_SAMPLES || row.sum_ai <= 0) return null;
+  const ratio = Math.min(CALIB_RATIO_MAX, Math.max(CALIB_RATIO_MIN, row.sum_user / row.sum_ai));
+  return { ratio: Math.round(ratio * 100) / 100, samples: row.samples };
+}
+
+function listCalibrations() {
+  return db.prepare(`
+    SELECT name, samples, ROUND(sum_user / sum_ai, 2) AS ratio,
+           ROUND(sum_ai / samples, 0) AS avg_ai_g, ROUND(sum_user / samples, 0) AS avg_user_g,
+           updated_at
+    FROM calibrations ORDER BY samples DESC
+  `).all();
+}
+
+// 重置某菜名的校准（样本异常时可清除重新积累）
+function resetCalibration(name) {
+  const info = db.prepare('DELETE FROM calibrations WHERE name = ?').run(String(name || '').trim().slice(0, 60));
+  return info.changes > 0;
+}
+
+// ============ 报告存档（连续性记忆） ============
+function saveReport(type, date, markdown, source) {
+  db.prepare('INSERT INTO reports (type, date, markdown, source) VALUES (?, ?, ?, ?)')
+    .run(String(type).slice(0, 10), date, String(markdown).slice(0, 8000), String(source || 'AI 生成').slice(0, 40));
+}
+
+// 某类型最近 N 份"AI 生成"的报告（兜底文本不进 prompt，避免污染记忆）
+function recentReports(type, limit = 2, maxChars = 400) {
+  const rows = db.prepare(`
+    SELECT date, markdown FROM reports
+    WHERE type = ? AND source = 'AI 生成'
+    ORDER BY created_at DESC, id DESC LIMIT ?
+  `).all(String(type).slice(0, 10), limit);
+  return rows.map((r) => ({ date: r.date, markdown: String(r.markdown).slice(0, maxChars) }));
+}
+
+function listReports(limit = 30) {
+  return db.prepare(`
+    SELECT id, type, date, source, length(markdown) AS size, created_at
+    FROM reports ORDER BY created_at DESC, id DESC LIMIT ?
+  `).all(limit);
+}
+
+function getReport(id) {
+  return db.prepare('SELECT * FROM reports WHERE id = ?').get(id);
+}
+
 seedMetricDefs(); // 首次启动预置常用指标（表为空时才写入）
 
 module.exports = {
@@ -472,4 +565,12 @@ module.exports = {
   saveDailyNotes,
   getDailyNotes,
   recentDailyNotes,
+  recordCalibration,
+  getCalibration,
+  listCalibrations,
+  resetCalibration,
+  saveReport,
+  recentReports,
+  listReports,
+  getReport,
 };

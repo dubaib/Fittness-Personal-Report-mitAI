@@ -282,6 +282,37 @@ async function main() {
   r = await req('GET', `/api/chart?date=${localDate()}&metric=kcal&sig=badbadbad`);
   check('错误签名 403', r.status === 403, `got ${r.status}`);
 
+  console.log('\n[K] 修正反哺（校准）');
+  r = await req('POST', '/api/meals', {
+    photo_token: '', meal_type: 'lunch', eaten_at: `${localDate()}T13:00`, notes: '校准测试',
+    items: [{ name: '校准测试菜XYZ', portion_g: 700, ai_portion_g: 500, kcal_per_100g: 0, protein_per_100g: 0, fat_per_100g: 0, carb_per_100g: 0, kcal: 500, source: 'vision', source_detail: '', confidence: 0.8, note: '', user_adjusted: true }],
+  });
+  check('校准测试餐入库', r.status === 200 && r.data.ok);
+  const calMealId = r.data.id;
+  r = await req('GET', '/api/calibrations');
+  const calEntry = r.data && r.data.calibrations && r.data.calibrations.find((c) => c.name === '校准测试菜XYZ');
+  check('校准样本已采集', !!calEntry && calEntry.samples === 1, JSON.stringify(r.data).slice(0, 200));
+  r = await req('DELETE', `/api/meals/${calMealId}`);
+  check('清理校准测试餐', r.status === 200);
+  r = await req('DELETE', '/api/calibrations/' + encodeURIComponent('校准测试菜XYZ'));
+  check('清理校准样本', r.status === 200 && r.data.ok);
+  r = await req('GET', '/api/calibrations');
+  check('校准样本已清除', !(r.data.calibrations || []).some((c) => c.name === '校准测试菜XYZ'));
+
+  console.log('\n[L] 报告存档');
+  r = await req('GET', '/api/reports');
+  check('/api/reports 200', r.status === 200 && r.data.ok && Array.isArray(r.data.reports));
+  const firstReport = r.data && r.data.reports && r.data.reports[0];
+  if (firstReport) {
+    r = await req('GET', `/api/reports/${firstReport.id}`);
+    check('报告全文可读', r.status === 200 && r.data.ok && typeof r.data.report.markdown === 'string'
+      && r.data.report.markdown.length > 0);
+    check('报告含类型与日期', ['daily', 'weekly', 'morning'].includes(r.data.report.type)
+      && /^\d{4}-\d{2}-\d{2}$/.test(r.data.report.date));
+  } else {
+    console.log('  （尚无报告存档，跳过全文断言；今晚日报后会自动入库）');
+  }
+
   console.log(`\n结果: ${pass} PASS / ${failCount} FAIL`);
   process.exit(failCount ? 1 : 0);
 }

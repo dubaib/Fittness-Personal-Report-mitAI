@@ -58,6 +58,7 @@ function showApp() {
   loadToday();
   loadMetrics();
   loadExercise();
+  initHistory();
 }
 
 $('loginForm').addEventListener('submit', async (e) => {
@@ -168,10 +169,11 @@ function renderEditor(data) {
     row.className = 'item-row';
     row.dataset.index = i;
     const srcLabel = item.source === 'off' ? '数据库' : 'AI估计';
+    const calBadge = item.calibration ? ` <span class="badge badge-cal">校准×${item.calibration.ratio}</span>` : '';
     const nameHtml = escapeHtml(item.name)
       + (item.matched_name && item.matched_name !== item.name
         ? ` <span class="muted small">≈${escapeHtml(item.matched_name)}</span>` : '')
-      + ` <span class="badge ${item.source === 'off' ? 'badge-off' : 'badge-vision'}">${srcLabel}</span>`;
+      + ` <span class="badge ${item.source === 'off' ? 'badge-off' : 'badge-vision'}">${srcLabel}</span>${calBadge}`;
     const noteHtml = item.note ? `<div class="muted small">${escapeHtml(item.note)}</div>` : '';
     row.innerHTML = `
       <div class="item-name">${nameHtml}${noteHtml}</div>
@@ -231,20 +233,21 @@ $('saveBtn').addEventListener('click', async () => {
           ? Math.round(((item.kcal_per_100g || 0) * portion / 100) * 10) / 10
           : Math.round(((item.kcal / Math.max(1, item.portion_g)) * portion) * 10) / 10)
         : item.kcal;
-      items.push({
-        name: item.name,
-        portion_g: portion,
-        kcal_per_100g: item.kcal_per_100g || 0,
-        protein_per_100g: item.protein_per_100g || 0,
-        fat_per_100g: item.fat_per_100g || 0,
-        carb_per_100g: item.carb_per_100g || 0,
-        kcal,
-        source: item.source,
-        source_detail: item.source_detail || '',
-        confidence: item.confidence,
-        note: item.note || '',
-        user_adjusted: adjusted,
-      });
+    items.push({
+      name: item.name,
+      portion_g: portion,
+      ai_portion_g: item.portion_g, // 识别时的（校准后）原始估计，供修正反哺采集
+      kcal_per_100g: item.kcal_per_100g || 0,
+      protein_per_100g: item.protein_per_100g || 0,
+      fat_per_100g: item.fat_per_100g || 0,
+      carb_per_100g: item.carb_per_100g || 0,
+      kcal,
+      source: item.source,
+      source_detail: item.source_detail || '',
+      confidence: item.confidence,
+      note: item.note || '',
+      user_adjusted: adjusted,
+    });
     });
     const payload = {
       photo_token: state.analysis.photo_token,
@@ -555,6 +558,54 @@ $('exercisePhotoInput').addEventListener('change', async (e) => {
     btnLabel.value = '';
   }
 });
+
+// ---------- 历史趋势 ----------
+async function initHistory() {
+  // 指标下拉：热量 + 已启用指标
+  const sel = $('historyMetric');
+  if (!sel.options.length) {
+    sel.innerHTML = '<option value="kcal">热量</option>';
+    metricAll.filter((m) => m.enabled).forEach((m) => {
+      const opt = document.createElement('option');
+      opt.value = m.key;
+      opt.textContent = m.name;
+      sel.appendChild(opt);
+    });
+  }
+  if (!$('historyDate').value) $('historyDate').value = localDate();
+  loadHistory();
+}
+
+async function loadHistory() {
+  const metric = $('historyMetric').value || 'kcal';
+  const date = $('historyDate').value || localDate();
+  const { status, data } = await api(`/api/trend?metric=${metric}&date=${date}`);
+  if (status !== 200 || !data || !data.ok) return;
+  $('historyImg').src = data.url;
+  $('historyImg').style.display = 'block';
+  // 数据点摘要：首尾对比
+  const pts = data.points.filter((p) => p.value > 0);
+  let summary = `无数据点`;
+  if (pts.length) {
+    const first = pts[0]; const last = pts[pts.length - 1];
+    const delta = Math.round((last.value - first.value) * 10) / 10;
+    const arrow = delta > 0 ? '↑' : delta < 0 ? '↓' : '→';
+    summary = `${data.name}：${pts.length} 个数据点，首 ${first.date.slice(5)} ${first.value}${data.unit} → 尾 ${last.date.slice(5)} ${last.value}${data.unit}（${arrow}${Math.abs(delta)}）`;
+  }
+  $('historySummary').textContent = summary;
+  // 该日饮食简表
+  const day = await api(`/api/today?date=${date}`);
+  if (day.status === 200 && day.data && day.data.ok) {
+    const t = day.data.totals;
+    const mealsHtml = day.data.meals.map((m) =>
+      `<div class="manage-row"><span>${MEAL_TYPE_ZH[m.meal_type] || m.meal_type} ${escapeHtml(m.eaten_at.slice(11, 16))}</span><span class="muted small">${m.items.map((it) => escapeHtml(it.name)).join('、') || '—'}</span><b>${m.total_kcal} 千卡</b></div>`).join('');
+    $('historyDay').innerHTML =
+      `<div class="muted small" style="margin:8px 0 4px">${date} 饮食：${t.kcal} 千卡 · 蛋白 ${t.protein}g · 脂肪 ${t.fat}g · 碳水 ${t.carbs}g</div>${mealsHtml || '<p class="muted small">该日没有饮食记录</p>'}`;
+  }
+}
+
+$('historyMetric').addEventListener('change', loadHistory);
+$('historyDate').addEventListener('change', loadHistory);
 
 // ---------- 服务状态角标 ----------
 async function refreshBadge() {
