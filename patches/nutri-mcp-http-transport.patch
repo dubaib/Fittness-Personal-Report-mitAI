@@ -11,13 +11,14 @@ index 9ccb7f3..67f6d99 100644
    // API Keys (optional)
    USDA_API_KEY: z.string().optional(),
 diff --git a/packages/core/src/transport/http.ts b/packages/core/src/transport/http.ts
-index 8c5a667..5f2fdc9 100644
+index 8c5a667..94902c0 100644
 --- a/packages/core/src/transport/http.ts
 +++ b/packages/core/src/transport/http.ts
-@@ -1,38 +1,55 @@
+@@ -1,39 +1,43 @@
  import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
  import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 +import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
++import { createServer } from '../server.js';
  import { getEnv } from '../config/env.js';
  import { getLogger } from './logger.js';
  
@@ -37,22 +38,18 @@ index 8c5a667..5f2fdc9 100644
 + *   GET  /health -> health check
 + *   GET  /       -> service info
 + *
-+ * Stateless mode (`sessionIdGenerator: undefined`) with `enableJsonResponse: true`
-+ * so plain JSON-RPC responses are returned instead of SSE streams — trivial to
-+ * consume from any HTTP client without an MCP SDK dependency.
++ * 每个请求独立创建 transport + McpServer（SDK 官方推荐的无状态模式）：
++ * 共享单个 transport 实例在并发请求下会进入坏状态（实测复现：并行 tools/call 后
++ * 所有 POST 500），每请求新建则完全隔离、并发安全。工具注册开销为毫秒级。
   */
  export class HttpTransport {
    private server: ReturnType<typeof createHttpServer> | null = null;
 -  private clients: Map<string, SSEClient> = new Map();
-+  private readonly mcpServer: McpServer;
-+  private streamableTransport: StreamableHTTPServerTransport | null = null;
- 
+-
 -  constructor(_mcpServer: McpServer) {
 -    // MCP server reference kept for future full protocol implementation
 -    void _mcpServer;
-+  constructor(mcpServer: McpServer) {
-+    this.mcpServer = mcpServer;
-   }
+-  }
  
    /**
     * Start HTTP server
@@ -64,27 +61,21 @@ index 8c5a667..5f2fdc9 100644
 +    const port = getEnv().HTTP_PORT;
 +    // 绑定地址：默认 0.0.0.0；生产部署建议 HTTP_HOST=127.0.0.1 只做内部服务
 +    const host = getEnv().HTTP_HOST;
-+
-+    // Connect the MCP server to a shared stateless streamable transport once.
-+    // Every POST /mcp is handled independently; no per-request session state.
-+    this.streamableTransport = new StreamableHTTPServerTransport({
-+      sessionIdGenerator: undefined,
-+      enableJsonResponse: true,
-+    });
-+    await this.mcpServer.connect(this.streamableTransport);
  
 +    await new Promise<void>((resolve, reject) => {
        this.server = createHttpServer((req, res) => {
          this.handleRequest(req, res).catch((error) => {
            logger.error('Request handling error', error);
 -          res.writeHead(500);
+-          res.end('Internal Server Error');
 +          if (!res.headersSent) {
 +            res.writeHead(500);
 +          }
-           res.end('Internal Server Error');
++          res.end();
          });
        });
-@@ -42,10 +59,10 @@ export class HttpTransport {
+ 
+@@ -42,10 +46,10 @@ export class HttpTransport {
          reject(error);
        });
  
@@ -99,7 +90,7 @@ index 8c5a667..5f2fdc9 100644
          resolve();
        });
      });
-@@ -56,19 +73,22 @@ export class HttpTransport {
+@@ -56,12 +60,6 @@ export class HttpTransport {
     */
    stop(): Promise<void> {
      return new Promise((resolve) => {
@@ -108,31 +99,11 @@ index 8c5a667..5f2fdc9 100644
 -        client.response.end();
 -      }
 -      this.clients.clear();
-+      const done = () => {
-+        logger.info('HTTP server stopped');
-+        resolve();
-+      };
-+      const closeTransport = () => {
-+        if (this.streamableTransport) {
-+          this.streamableTransport.close().then(() => done()).catch(() => done());
-+        } else {
-+          done();
-+        }
-+      };
- 
+-
        if (this.server) {
--        this.server.close(() => {
--          logger.info('HTTP server stopped');
--          resolve();
--        });
-+        this.server.close(() => closeTransport());
-       } else {
--        resolve();
-+        closeTransport();
-       }
-     });
-   }
-@@ -82,7 +102,7 @@ export class HttpTransport {
+         this.server.close(() => {
+           logger.info('HTTP server stopped');
+@@ -82,7 +80,7 @@ export class HttpTransport {
      // CORS headers
      res.setHeader('Access-Control-Allow-Origin', '*');
      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -141,7 +112,7 @@ index 8c5a667..5f2fdc9 100644
  
      if (req.method === 'OPTIONS') {
        res.writeHead(204);
-@@ -97,11 +117,9 @@ export class HttpTransport {
+@@ -97,11 +95,8 @@ export class HttpTransport {
        case '/health':
          this.handleHealth(res);
          break;
@@ -150,23 +121,57 @@ index 8c5a667..5f2fdc9 100644
 -        break;
        case '/mcp':
 -        await this.handleMCP(req, res);
-+        // Delegate JSON-RPC handling (body parsing, 405s, 400s) to the SDK transport
-+        await this.streamableTransport!.handleRequest(req, res);
++        await this.handleMcp(req, res);
          break;
        default:
          res.writeHead(404);
-@@ -117,9 +135,9 @@ export class HttpTransport {
+@@ -109,6 +104,34 @@ export class HttpTransport {
+     }
+   }
+ 
++  /**
++   * POST /mcp：每请求独立的 stateless transport + McpServer（并发安全）
++   */
++  private async handleMcp(req: IncomingMessage, res: ServerResponse): Promise<void> {
++    const mcpServer = createServer();
++    const transport = new StreamableHTTPServerTransport({
++      sessionIdGenerator: undefined,
++      enableJsonResponse: true,
++    });
++    try {
++      await mcpServer.connect(transport);
++      await transport.handleRequest(req, res);
++    } catch (error) {
++      logger.error('MCP request error', error);
++      if (!res.headersSent) {
++        res.writeHead(500, { 'Content-Type': 'application/json' });
++        res.end(JSON.stringify({
++          jsonrpc: '2.0',
++          error: { code: -32603, message: 'Internal server error' },
++        }));
++      }
++    } finally {
++      try {
++        await mcpServer.close(); // Protocol.close 会一并关闭 transport
++      } catch { /* 忽略清理异常 */ }
++    }
++  }
++
+   /**
+    * Handle root endpoint
+    */
+@@ -117,9 +140,9 @@ export class HttpTransport {
      res.end(JSON.stringify({
        name: 'nutri-mcp',
        version: '1.0.0',
-+      transport: 'streamable-http (stateless, JSON responses)',
++      transport: 'streamable-http (stateless, JSON responses, per-request transport)',
        endpoints: {
          health: '/health',
 -        sse: '/sse',
          mcp: '/mcp',
        },
      }));
-@@ -133,106 +151,9 @@ export class HttpTransport {
+@@ -133,108 +156,13 @@ export class HttpTransport {
      res.end(JSON.stringify({
        status: 'healthy',
        timestamp: new Date().toISOString(),
@@ -274,3 +279,8 @@ index 8c5a667..5f2fdc9 100644
  }
  
  export function createHttpTransport(mcpServer: McpServer): HttpTransport {
+-  return new HttpTransport(mcpServer);
++  // mcpServer 参数保留以兼容旧调用签名；HTTP 模式下每请求自建 server
++  void mcpServer;
++  return new HttpTransport();
+ }

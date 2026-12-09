@@ -559,6 +559,116 @@ $('exercisePhotoInput').addEventListener('change', async (e) => {
   }
 });
 
+// ---------- 条码快速通道 ----------
+let scanStream = null;
+let scanTimer = null;
+
+function guessMealTypeByHour() {
+  const h = new Date().getHours();
+  if (h >= 5 && h < 10) return 'breakfast';
+  if (h >= 10 && h < 14) return 'lunch';
+  if (h >= 17 && h < 21) return 'dinner';
+  return 'snack';
+}
+
+async function lookupBarcode(code) {
+  code = String(code || '').replace(/\D/g, '');
+  if (!/^\d{6,14}$/.test(code)) {
+    setStatus('条码应为 6~14 位数字', true);
+    return;
+  }
+  state.busy = true;
+  setStatus(`查询条码 ${code}…`);
+  try {
+    const { status, data } = await api('/api/barcode/' + code);
+    if (status === 400) {
+      setStatus(data && data.error || '条码格式不正确', true);
+      return;
+    }
+    if (status !== 200 || !data || !data.ok) {
+      setStatus((data && data.error) || `查询失败（HTTP ${status}）`, true);
+      return;
+    }
+    if (!data.found) {
+      setStatus(`数据库未收录条码 ${code}，试试拍照识别`, true);
+      return;
+    }
+    setStatus('');
+    state.analysis = {
+      photo_token: null,
+      meal_type_guess: guessMealTypeByHour(),
+      items: [data.item],
+      totals: { kcal: data.item.kcal, protein: 0, fat: 0, carbs: 0 },
+    };
+    renderEditor(state.analysis);
+    $('editorCard').scrollIntoView({ behavior: 'smooth' });
+  } catch (err) {
+    setStatus(`条码查询失败: ${err.message}`, true);
+  } finally {
+    state.busy = false;
+  }
+}
+
+function stopScan() {
+  if (scanTimer) { clearInterval(scanTimer); scanTimer = null; }
+  if (scanStream) {
+    scanStream.getTracks().forEach((t) => t.stop());
+    scanStream = null;
+  }
+  $('scanOverlay').classList.add('hidden');
+}
+
+$('scanBtn').addEventListener('click', async () => {
+  if (state.busy) return;
+  const overlay = $('scanOverlay');
+  const tip = $('scanTip');
+  const supported = 'BarcodeDetector' in window;
+  if (!window.isSecureContext) {
+    tip.textContent = '当前是非 HTTPS 环境，浏览器不允许调用摄像头 —— 请手动输入条码数字（下方输入框），效果相同';
+  } else if (supported) {
+    tip.textContent = '对准商品条码，自动识别…';
+  } else {
+    tip.textContent = '此浏览器不支持实时扫码（iOS Safari 暂不支持），请手动输入条码数字';
+  }
+  overlay.classList.remove('hidden');
+  $('barcodeInput').focus();
+  if (!supported || !window.isSecureContext) return;
+
+  try {
+    scanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    $('scanVideo').srcObject = scanStream;
+    const detector = new BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128'] });
+    scanTimer = setInterval(async () => {
+      try {
+        if (!scanStream) return;
+        const codes = await detector.detect($('scanVideo'));
+        if (codes && codes.length) {
+          const code = codes[0].rawValue;
+          stopScan();
+          lookupBarcode(code);
+        }
+      } catch { /* 帧未就绪，下轮再试 */ }
+    }, 400);
+  } catch (err) {
+    tip.textContent = `摄像头启动失败（${err.message}），请手动输入条码`;
+  }
+});
+
+$('scanStopBtn').addEventListener('click', stopScan);
+
+$('barcodeGoBtn').addEventListener('click', () => {
+  stopScan();
+  lookupBarcode($('barcodeInput').value);
+});
+
+$('barcodeInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    stopScan();
+    lookupBarcode($('barcodeInput').value);
+  }
+});
+
 // ---------- 历史趋势 ----------
 async function initHistory() {
   // 指标下拉：热量 + 已启用指标

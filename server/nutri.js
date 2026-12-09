@@ -131,4 +131,41 @@ async function lookupFood(name, { maxCandidates = 3 } = {}) {
   return { ok: true, product: null }; // 搜不到/无数据：走视觉估计回退
 }
 
-module.exports = { callTool, lookupFood, health };
+// 条码直查：getProductByBarcode 确认商品存在 → analyzeNutrition 取每100g营养
+// 返回 { found: true, product } | { found: false } | { ok: false, error }
+async function getByBarcode(code) {
+  const c = String(code || '').replace(/\D/g, '');
+  if (!/^\d{6,14}$/.test(c)) return { ok: false, error: '条码格式不正确' };
+
+  const p = await callTool('getProductByBarcode', { barcode: c }, 30000);
+  if (!p.ok) {
+    // 商品不存在是正常业务分支，不是错误
+    if (/not found|PRODUCT_NOT_FOUND/i.test(p.error || '')) return { found: false };
+    return { ok: false, error: p.error };
+  }
+  if (!p.data || !p.data.name || p.data.name === 'Unknown Product') {
+    return { found: false };
+  }
+  const a = await callTool('analyzeNutrition', { barcode: c }, 30000);
+  if (!a.ok) {
+    if (/not found|PRODUCT_NOT_FOUND/i.test(a.error || '')) return { found: false };
+    return { found: false }; // 有商品但分析失败：按无数据处理，前端提示换拍照识别
+  }
+  const kcal100 = fin(a.data.calories);
+  if (kcal100 <= 0) return { found: false }; // 有商品但无营养数据
+  const m = a.data.macros || {};
+  return {
+    found: true,
+    product: {
+      barcode: c,
+      name: p.data.name,
+      brand: p.data.brand || '',
+      kcal100,
+      protein100: fin(m.protein && m.protein.grams),
+      fat100: fin(m.fat && m.fat.grams),
+      carb100: fin(m.carbs && m.carbs.grams),
+    },
+  };
+}
+
+module.exports = { callTool, lookupFood, getByBarcode, health };

@@ -313,6 +313,16 @@ async function main() {
     console.log('  （尚无报告存档，跳过全文断言；今晚日报后会自动入库）');
   }
 
+  console.log('\n[M] 条码快速通道');
+  r = await req('GET', '/api/barcode/3017620422003'); // Nutella
+  check('Nutella 条码直查命中', r.status === 200 && r.data.found === true
+    && r.data.item && Math.abs(r.data.item.kcal_per_100g - 539) < 5
+    && r.data.item.source === 'off', JSON.stringify(r.data).slice(0, 150));
+  r = await req('GET', '/api/barcode/abc123');
+  check('非法条码 400', r.status === 400, `got ${r.status}`);
+  r = await req('GET', '/api/barcode/9999999999999');
+  check('未收录条码 found:false', r.status === 200 && r.data.found === false, JSON.stringify(r.data).slice(0, 100));
+
   console.log(`\n结果: ${pass} PASS / ${failCount} FAIL`);
   process.exit(failCount ? 1 : 0);
 }

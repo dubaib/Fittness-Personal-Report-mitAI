@@ -417,6 +417,38 @@ router.post('/report/morning', async (req, res) => {
   res.json(r);
 });
 
+// ---------- 条码快速通道（预包装食品直查，比拍照准） ----------
+router.get('/barcode/:code', async (req, res) => {
+  const code = String(req.params.code || '').replace(/\D/g, '');
+  if (!/^\d{6,14}$/.test(code)) {
+    return res.status(400).json({ ok: false, error: '条码应为 6~14 位数字' });
+  }
+  const r = await nutri.getByBarcode(code).catch((err) => ({ ok: false, error: err.message }));
+  if (r.ok === false) return res.status(500).json({ ok: false, error: r.error || '查询失败' });
+  if (!r.found) return res.json({ ok: true, found: false, code });
+  const pr = r.product;
+  res.json({
+    ok: true,
+    found: true,
+    code,
+    item: {
+      name: pr.name,
+      matched_name: pr.name,
+      portion_g: 100, // 默认按 100g，用户在编辑器里改成实际食用量
+      kcal_per_100g: pr.kcal100,
+      protein_per_100g: pr.protein100,
+      fat_per_100g: pr.fat100,
+      carb_per_100g: pr.carb100,
+      kcal: pr.kcal100,
+      source: 'off',
+      source_detail: `${pr.name}${pr.brand ? ` (${pr.brand})` : ''} #${pr.barcode}`,
+      confidence: 1,
+      note: '条码直查',
+      calibration: null,
+    },
+  });
+});
+
 // ---------- 报告存档与趋势（透明 + 前端历史页用） ----------
 router.get('/reports', (req, res) => {
   res.json({ ok: true, reports: db.listReports(30) });

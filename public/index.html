@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#1f2937">
   <link rel="manifest" href="manifest.json">
   <title>饮食记录</title>
-  <link rel="stylesheet" href="style.css?v=7">
+  <link rel="stylesheet" href="style.css?v=8">
 </head>
 <body>
   <header class="topbar">
@@ -35,6 +35,18 @@
           <div id="cameraActions" class="camera-actions">
             <label class="cam-btn" for="cameraInput">&#128247; 拍照</label>
             <label class="cam-btn" for="albumInput">&#128449; 从相册选择</label>
+            <button type="button" class="cam-btn" id="scanBtn">&#128279; 扫条码</button>
+          </div>
+          <div id="manualBarcode" class="manual-barcode">
+            <input type="text" id="barcodeInput" inputmode="numeric" placeholder="或手动输入条码数字" maxlength="14">
+            <button type="button" id="barcodeGoBtn">查询</button>
+          </div>
+        </div>
+        <div id="scanOverlay" class="hidden">
+          <video id="scanVideo" autoplay playsinline muted></video>
+          <div class="scan-tip" id="scanTip">对准商品条码，自动识别…</div>
+          <div class="scan-btns">
+            <button type="button" id="scanStopBtn" class="secondary">停止扫码</button>
           </div>
         </div>
         <div class="status" id="uploadStatus"></div>
@@ -114,6 +126,6 @@
     </div>
   </main>
 
-  <script src="app.js?v=7"></script>
+  <script src="app.js?v=8"></script>
 </body>
 </html>
