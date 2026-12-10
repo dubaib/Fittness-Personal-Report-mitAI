@@ -168,4 +168,34 @@ async function getByBarcode(code) {
   };
 }
 
-module.exports = { callTool, lookupFood, getByBarcode, health };
+// 关键词搜索：searchProducts 拿候选 → 并行 analyzeNutrition 过滤出有营养数据的
+// 返回 [{name, brand, barcode, kcal100, protein100, fat100, carb100}]
+async function searchFoodsOff(query, limit = 5) {
+  const q = String(query || '').trim().slice(0, 80);
+  if (!q) return [];
+  const s = await callTool('searchProducts', { query: q, pageSize: 8 }, 30000);
+  if (!s.ok) return [];
+  const items = ((s.data && Array.isArray(s.data.items)) ? s.data.items : [])
+    .filter((it) => it && it.barcode)
+    .slice(0, limit);
+  const out = await Promise.all(items.map(async (it) => {
+    const barcode = String(it.barcode);
+    const a = await callTool('analyzeNutrition', { barcode }, 30000);
+    if (!a.ok || !a.data) return null;
+    const kcal100 = fin(a.data.calories);
+    if (kcal100 <= 0) return null;
+    const m = a.data.macros || {};
+    return {
+      name: it.name || '',
+      brand: it.brand || '',
+      barcode,
+      kcal100,
+      protein100: fin(m.protein && m.protein.grams),
+      fat100: fin(m.fat && m.fat.grams),
+      carb100: fin(m.carbs && m.carbs.grams),
+    };
+  }));
+  return out.filter(Boolean);
+}
+
+module.exports = { callTool, lookupFood, getByBarcode, searchFoodsOff, health };

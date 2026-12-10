@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#1f2937">
   <link rel="manifest" href="manifest.json">
   <title>饮食记录</title>
-  <link rel="stylesheet" href="style.css?v=8">
+  <link rel="stylesheet" href="style.css?v=10">
 </head>
 <body>
   <header class="topbar">
@@ -36,6 +36,7 @@
             <label class="cam-btn" for="cameraInput">&#128247; 拍照</label>
             <label class="cam-btn" for="albumInput">&#128449; 从相册选择</label>
             <button type="button" class="cam-btn" id="scanBtn">&#128279; 扫条码</button>
+            <button type="button" class="cam-btn" id="manualEntryBtn">&#9998; 手动录入</button>
           </div>
           <div id="manualBarcode" class="manual-barcode">
             <input type="text" id="barcodeInput" inputmode="numeric" placeholder="或手动输入条码数字" maxlength="14">
@@ -54,7 +55,7 @@
 
       <!-- 识别结果修正 -->
       <section id="editorCard" class="card hidden">
-        <h2>识别结果 <small>（可修正分量后保存）</small></h2>
+        <h2><span id="editorTitle">识别结果</span> <small id="editorMode">（可修正分量后保存）</small></h2>
         <div class="row">
           <select id="mealType" aria-label="餐次">
             <option value="breakfast">早餐</option>
@@ -66,6 +67,11 @@
           <input type="datetime-local" id="eatenAt" aria-label="用餐时间">
         </div>
         <div id="itemList"></div>
+        <div class="food-search">
+          <input type="text" id="foodSearchInput" placeholder="搜索添加食物（如：酸梅汤、牛肉面、可乐）">
+          <button type="button" id="foodSearchBtn">搜索</button>
+        </div>
+        <div id="foodSearchResults" class="food-search-results hidden"></div>
         <div class="totals" id="editorTotals"></div>
         <input type="text" id="notes" placeholder="备注（可选）" maxlength="200">
         <div class="btn-row">
@@ -126,6 +132,6 @@
     </div>
   </main>
 
-  <script src="app.js?v=8"></script>
+  <script src="app.js?v=10"></script>
 </body>
 </html>

@@ -10,6 +10,7 @@ const db = require('./db');
 const vision = require('./vision');
 const nutri = require('./nutri');
 const chart = require('./chart');
+const foodTable = require('./foodtable');
 
 const router = express.Router();
 
@@ -415,6 +416,46 @@ router.post('/report/weekly', async (req, res) => {
 router.post('/report/morning', async (req, res) => {
   const r = await report.pushMorningReport();
   res.json(r);
+});
+
+// ---------- 手动搜索录入：本地营养表 + Open Food Facts 合并 ----------
+router.get('/foods/search', async (req, res) => {
+  const q = String(req.query.q || '').trim().slice(0, 40);
+  if (!q) return res.json({ ok: true, results: [] });
+
+  // 本地表优先（中式食物覆盖好、零延迟）
+  const local = foodTable.searchFoodTable(q, 8).map((x) => ({
+    name: x.name,
+    portion_g: 100,
+    kcal_per_100g: x.kcal,
+    protein_per_100g: x.protein,
+    fat_per_100g: x.fat,
+    carb_per_100g: x.carb,
+    source: 'local',
+    source_detail: '本地营养表（估计值）',
+    confidence: 0.8,
+  }));
+
+  // 本地命中足够多则不再查 OFF（中文词 OFF 覆盖差，省 2~5 秒延迟）
+  let off = [];
+  if (local.length < 5) {
+    off = await nutri.searchFoodsOff(q, 5).catch(() => []);
+  }
+  const offItems = off.map((x) => ({
+    name: x.name,
+    portion_g: 100,
+    kcal_per_100g: x.kcal100,
+    protein_per_100g: x.protein100,
+    fat_per_100g: x.fat100,
+    carb_per_100g: x.carb100,
+    source: 'off',
+    source_detail: `${x.name}${x.brand ? ` (${x.brand})` : ''} #${x.barcode}`,
+    confidence: 0.9,
+  }));
+  // 按名称去重（本地优先）
+  const seen = new Set(local.map((x) => x.name.toLowerCase()));
+  const results = local.concat(offItems.filter((x) => !seen.has(x.name.toLowerCase()))).slice(0, 12);
+  res.json({ ok: true, results });
 });
 
 // ---------- 条码快速通道（预包装食品直查，比拍照准） ----------

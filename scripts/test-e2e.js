@@ -323,6 +323,17 @@ async function main() {
   r = await req('GET', '/api/barcode/9999999999999');
   check('未收录条码 found:false', r.status === 200 && r.data.found === false, JSON.stringify(r.data).slice(0, 100));
 
+  console.log('\n[N] 食物搜索录入');
+  r = await req('GET', '/api/foods/search?q=' + encodeURIComponent('酸梅汤'));
+  check('搜索酸梅汤命中本地表', r.status === 200 && r.data.results.some((x) => x.name === '酸梅汤' && x.source === 'local' && x.kcal_per_100g === 38),
+    JSON.stringify(r.data.results || []).slice(0, 150));
+  r = await req('GET', '/api/foods/search?q=' + encodeURIComponent('可乐'));
+  check('搜索可乐命中', r.status === 200 && r.data.results.some((x) => x.name.includes('可乐')));
+  r = await req('GET', '/api/foods/search?q=' + encodeURIComponent('zzz无此食物'));
+  check('无匹配返回空数组', r.status === 200 && Array.isArray(r.data.results) && r.data.results.length === 0);
+  r = await req('GET', '/api/foods/search?q=');
+  check('空关键词空数组', r.status === 200 && r.data.results.length === 0);
+
   console.log(`\n结果: ${pass} PASS / ${failCount} FAIL`);
   process.exit(failCount ? 1 : 0);
 }

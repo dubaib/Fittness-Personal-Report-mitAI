@@ -133,6 +133,8 @@ function resetUpload() {
   $('cameraInput').value = '';
   $('albumInput').value = '';
   $('preview').src = '';
+  $('foodSearchInput').value = '';
+  $('foodSearchResults').classList.add('hidden');
 }
 
 async function analyzeBlob(blob) {
@@ -159,32 +161,43 @@ async function analyzeBlob(blob) {
 
 function renderEditor(data) {
   $('editorCard').classList.remove('hidden');
+  $('editorTitle').textContent = data.manual ? '手动录入' : '识别结果';
+  $('editorMode').textContent = data.manual ? '（搜索添加食物，可改分量）' : '（AI 识别，可修正分量后保存）';
   $('mealType').value = data.meal_type_guess || 'other';
   $('eatenAt').value = localDateTimeInput();
   $('notes').value = '';
+  $('foodSearchInput').value = '';
+  $('foodSearchResults').classList.add('hidden');
   const list = $('itemList');
   list.innerHTML = '';
   data.items.forEach((item, i) => {
     const row = document.createElement('div');
     row.className = 'item-row';
     row.dataset.index = i;
-    const srcLabel = item.source === 'off' ? '数据库' : 'AI估计';
+    const srcLabel = item.source === 'off' ? '数据库' : item.source === 'local' ? '本地表' : 'AI估计';
     const calBadge = item.calibration ? ` <span class="badge badge-cal">校准×${item.calibration.ratio}</span>` : '';
     const nameHtml = escapeHtml(item.name)
       + (item.matched_name && item.matched_name !== item.name
         ? ` <span class="muted small">≈${escapeHtml(item.matched_name)}</span>` : '')
-      + ` <span class="badge ${item.source === 'off' ? 'badge-off' : 'badge-vision'}">${srcLabel}</span>${calBadge}`;
+      + ` <span class="badge ${item.source === 'off' ? 'badge-off' : item.source === 'local' ? 'badge-cal' : 'badge-vision'}">${srcLabel}</span>${calBadge}`;
     const noteHtml = item.note ? `<div class="muted small">${escapeHtml(item.note)}</div>` : '';
     row.innerHTML = `
       <div class="item-name">${nameHtml}${noteHtml}</div>
       <div class="item-ctrl">
-        <input type="number" class="portion" min="0" max="5000" step="5" value="${item.portion_g}">
+        <input type="number" class="portion" min="0" max="5000" step="5" value="${item._inputG ?? item.portion_g}">
         <span class="unit">g</span>
         <span class="item-kcal" data-kcal="${item.kcal}">${item.kcal} 千卡</span>
       </div>`;
     list.appendChild(row);
   });
-  list.querySelectorAll('.portion').forEach((inp) => inp.addEventListener('input', recomputeEditor));
+  list.querySelectorAll('.portion').forEach((inp) => inp.addEventListener('input', (e) => {
+    const row = e.target.closest('.item-row');
+    const idx = Number(row.dataset.index);
+    if (state.analysis && state.analysis.items[idx]) {
+      state.analysis.items[idx]._inputG = e.target.value; // 追加条目重渲染时保留已改克数
+    }
+    recomputeEditor();
+  }));
   recomputeEditor();
 }
 
@@ -233,22 +246,26 @@ $('saveBtn').addEventListener('click', async () => {
           ? Math.round(((item.kcal_per_100g || 0) * portion / 100) * 10) / 10
           : Math.round(((item.kcal / Math.max(1, item.portion_g)) * portion) * 10) / 10)
         : item.kcal;
-    items.push({
-      name: item.name,
-      portion_g: portion,
-      ai_portion_g: item.portion_g, // 识别时的（校准后）原始估计，供修正反哺采集
-      kcal_per_100g: item.kcal_per_100g || 0,
-      protein_per_100g: item.protein_per_100g || 0,
-      fat_per_100g: item.fat_per_100g || 0,
-      carb_per_100g: item.carb_per_100g || 0,
-      kcal,
-      source: item.source,
-      source_detail: item.source_detail || '',
-      confidence: item.confidence,
-      note: item.note || '',
-      user_adjusted: adjusted,
+      items.push({
+        name: item.name,
+        portion_g: portion,
+        ai_portion_g: item.manual ? undefined : item.portion_g, // 手动条目无 AI 估计，不进校准
+        kcal_per_100g: item.kcal_per_100g || 0,
+        protein_per_100g: item.protein_per_100g || 0,
+        fat_per_100g: item.fat_per_100g || 0,
+        carb_per_100g: item.carb_per_100g || 0,
+        kcal,
+        source: item.source === 'off' ? 'off' : 'vision',
+        source_detail: item.source_detail || '',
+        confidence: item.confidence,
+        note: item.note || '',
+        user_adjusted: adjusted,
+      });
     });
-    });
+    if (!items.length) {
+      setStatus('请先拍照识别、扫码或用搜索添加至少一个食物', true);
+      return;
+    }
     const payload = {
       photo_token: state.analysis.photo_token,
       meal_type: $('mealType').value,
@@ -667,6 +684,89 @@ $('barcodeInput').addEventListener('keydown', (e) => {
     stopScan();
     lookupBarcode($('barcodeInput').value);
   }
+});
+
+// ---------- 手动搜索录入 ----------
+async function searchFood() {
+  if (!state.analysis) return;
+  const q = $('foodSearchInput').value.trim();
+  if (!q) return;
+  const btn = $('foodSearchBtn');
+  const box = $('foodSearchResults');
+  btn.disabled = true;
+  btn.textContent = '搜索中…';
+  try {
+    const { status, data } = await api('/api/foods/search?q=' + encodeURIComponent(q));
+    box.classList.remove('hidden');
+    if (status !== 200 || !data || !data.ok) {
+      box.innerHTML = `<div class="fs-row muted">${escapeHtml((data && data.error) || '搜索失败')}</div>`;
+      return;
+    }
+    if (!data.results.length) {
+      box.innerHTML = '<div class="fs-row muted">没有匹配结果（试试更短的词，或改用拍照识别）</div>';
+      return;
+    }
+    box.dataset.results = JSON.stringify(data.results);
+    box.innerHTML = data.results.map((r, i) => `
+      <div class="fs-row">
+        <span class="fs-name">${escapeHtml(r.name)}
+          <span class="muted small">${Math.round(r.kcal_per_100g)}千卡/100g</span>
+          <span class="badge ${r.source === 'off' ? 'badge-off' : 'badge-cal'}">${r.source === 'off' ? '数据库' : '本地表'}</span>
+        </span>
+        <button type="button" class="fs-add" data-i="${i}">添加</button>
+      </div>`).join('');
+    box.querySelectorAll('.fs-add').forEach((b) => b.addEventListener('click', () => {
+      const results = JSON.parse(box.dataset.results);
+      addFoodItem(results[Number(b.dataset.i)]);
+      box.classList.add('hidden');
+      $('foodSearchInput').value = '';
+    }));
+  } catch (err) {
+    box.innerHTML = `<div class="fs-row muted">搜索失败: ${escapeHtml(err.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '搜索';
+  }
+}
+
+function addFoodItem(r) {
+  if (!state.analysis) return;
+  const g = r.portion_g || 100;
+  state.analysis.items.push({
+    name: r.name,
+    matched_name: '',
+    portion_g: g,
+    kcal_per_100g: r.kcal_per_100g || 0,
+    protein_per_100g: r.protein_per_100g || 0,
+    fat_per_100g: r.fat_per_100g || 0,
+    carb_per_100g: r.carb_per_100g || 0,
+    kcal: Math.round(((r.kcal_per_100g || 0) * g) / 100 * 10) / 10,
+    source: r.source === 'off' ? 'off' : 'local',
+    source_detail: r.source_detail || '',
+    confidence: r.confidence || 0.8,
+    note: r.source === 'local' ? '本地营养表' : '',
+    manual: true,
+  });
+  renderEditor(state.analysis);
+}
+
+$('foodSearchBtn').addEventListener('click', searchFood);
+$('foodSearchInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); searchFood(); }
+});
+
+$('manualEntryBtn').addEventListener('click', () => {
+  if (state.busy) return;
+  state.analysis = {
+    manual: true,
+    photo_token: null,
+    meal_type_guess: guessMealTypeByHour(),
+    items: [],
+    totals: { kcal: 0, protein: 0, fat: 0, carbs: 0 },
+  };
+  renderEditor(state.analysis);
+  $('editorCard').scrollIntoView({ behavior: 'smooth' });
+  $('foodSearchInput').focus();
 });
 
 // ---------- 历史趋势 ----------
