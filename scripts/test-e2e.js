@@ -334,6 +334,14 @@ async function main() {
   r = await req('GET', '/api/foods/search?q=');
   check('空关键词空数组', r.status === 200 && r.data.results.length === 0);
 
+  console.log('\n[O] GLM 智能估算（真调 LLM，花几厘钱）');
+  r = await req('GET', '/api/foods/ai-estimate?q=' + encodeURIComponent('鸡蛋'));
+  check('AI估算鸡蛋 200 且数值合理', r.status === 200 && r.data.ok && r.data.result
+    && r.data.result.kcal_per_100g > 20 && r.data.result.kcal_per_100g < 300
+    && r.data.result.protein_per_100g > 5, JSON.stringify(r.data.result || {}).slice(0, 150));
+  r = await req('GET', '/api/foods/ai-estimate?q=' + encodeURIComponent('鸡蛋'));
+  check('同名估算走缓存(cached)', r.status === 200 && r.data.cached === true, JSON.stringify(r.data).slice(0, 80));
+
   console.log(`\n结果: ${pass} PASS / ${failCount} FAIL`);
   process.exit(failCount ? 1 : 0);
 }

@@ -174,12 +174,12 @@ function renderEditor(data) {
     const row = document.createElement('div');
     row.className = 'item-row';
     row.dataset.index = i;
-    const srcLabel = item.source === 'off' ? '数据库' : item.source === 'local' ? '本地表' : 'AI估计';
+    const srcLabel = item.source === 'off' ? '数据库' : item.source === 'local' ? '本地表' : item.source === 'ai' ? '🤖AI估算' : 'AI估计';
     const calBadge = item.calibration ? ` <span class="badge badge-cal">校准×${item.calibration.ratio}</span>` : '';
     const nameHtml = escapeHtml(item.name)
       + (item.matched_name && item.matched_name !== item.name
         ? ` <span class="muted small">≈${escapeHtml(item.matched_name)}</span>` : '')
-      + ` <span class="badge ${item.source === 'off' ? 'badge-off' : item.source === 'local' ? 'badge-cal' : 'badge-vision'}">${srcLabel}</span>${calBadge}`;
+      + ` <span class="badge ${item.source === 'off' ? 'badge-off' : item.source === 'local' ? 'badge-cal' : item.source === 'ai' ? 'badge-ai' : 'badge-vision'}">${srcLabel}</span>${calBadge}`;
     const noteHtml = item.note ? `<div class="muted small">${escapeHtml(item.note)}</div>` : '';
     row.innerHTML = `
       <div class="item-name">${nameHtml}${noteHtml}</div>
@@ -703,15 +703,15 @@ async function searchFood() {
       return;
     }
     if (!data.results.length) {
-      box.innerHTML = '<div class="fs-row muted">没有匹配结果（试试更短的词，或改用拍照识别）</div>';
-      return;
+      // 不提前 return：结果为空时仍要走下方 AI 渐进估算流程
+      box.innerHTML = '<div class="fs-row muted">没有现成匹配，等 AI 估算或试试更短的词</div>';
     }
     box.dataset.results = JSON.stringify(data.results);
     box.innerHTML = data.results.map((r, i) => `
       <div class="fs-row">
         <span class="fs-name">${escapeHtml(r.name)}
           <span class="muted small">${Math.round(r.kcal_per_100g)}千卡/100g</span>
-          <span class="badge ${r.source === 'off' ? 'badge-off' : 'badge-cal'}">${r.source === 'off' ? '数据库' : '本地表'}</span>
+          <span class="badge ${r.source === 'off' ? 'badge-off' : r.source === 'ai' ? 'badge-ai' : 'badge-cal'}">${r.source === 'off' ? '数据库' : r.source === 'ai' ? 'AI估算' : '本地表'}</span>
         </span>
         <button type="button" class="fs-add" data-i="${i}">添加</button>
       </div>`).join('');
@@ -721,6 +721,45 @@ async function searchFood() {
       box.classList.add('hidden');
       $('foodSearchInput').value = '';
     }));
+
+    // 结果太少（<3）：渐进追加 GLM 智能估算卡，保证"搜什么都有"
+    if (data.ai_estimate && data.results.length < 3) {
+      const aiRow = document.createElement('div');
+      aiRow.className = 'fs-row';
+      aiRow.id = 'fsAiRow';
+      aiRow.innerHTML = '<span class="fs-name muted">🤖 AI 估算中…（约需数秒）</span>';
+      box.appendChild(aiRow);
+      try {
+        const aiRes = await api(data.ai_estimate.endpoint);
+        const r = aiRes.data && aiRes.data.result;
+        aiRow.remove();
+        if (r) {
+          const results = JSON.parse(box.dataset.results);
+          results.push({
+            name: r.name, portion_g: 100,
+            kcal_per_100g: r.kcal_per_100g, protein_per_100g: r.protein_per_100g,
+            fat_per_100g: r.fat_per_100g, carb_per_100g: r.carb_per_100g,
+            source: 'ai', source_detail: r.source_detail || 'GLM 智能估算', confidence: 0.7,
+          });
+          box.dataset.results = JSON.stringify(results);
+          const idx = results.length - 1;
+          const aiCard = document.createElement('div');
+          aiCard.className = 'fs-row';
+          aiCard.innerHTML = `
+            <span class="fs-name">${escapeHtml(r.name)}
+              <span class="muted small">${Math.round(r.kcal_per_100g)}千卡/100g</span>
+              <span class="badge badge-ai">🤖 AI估算</span>
+            </span>
+            <button type="button" class="fs-add" data-i="${idx}">添加</button>`;
+          box.appendChild(aiCard);
+          aiCard.querySelector('.fs-add').addEventListener('click', () => {
+            addFoodItem(JSON.parse(box.dataset.results)[idx]);
+            box.classList.add('hidden');
+            $('foodSearchInput').value = '';
+          });
+        }
+      } catch { /* AI 卡失败不影响主结果 */ }
+    }
   } catch (err) {
     box.innerHTML = `<div class="fs-row muted">搜索失败: ${escapeHtml(err.message)}</div>`;
   } finally {
@@ -741,10 +780,10 @@ function addFoodItem(r) {
     fat_per_100g: r.fat_per_100g || 0,
     carb_per_100g: r.carb_per_100g || 0,
     kcal: Math.round(((r.kcal_per_100g || 0) * g) / 100 * 10) / 10,
-    source: r.source === 'off' ? 'off' : 'local',
+    source: r.source === 'off' ? 'off' : r.source === 'ai' ? 'ai' : 'local',
     source_detail: r.source_detail || '',
     confidence: r.confidence || 0.8,
-    note: r.source === 'local' ? '本地营养表' : '',
+    note: r.source === 'local' ? '本地营养表' : r.source === 'ai' ? 'GLM 估算' : '',
     manual: true,
   });
   renderEditor(state.analysis);

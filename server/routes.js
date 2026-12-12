@@ -11,6 +11,7 @@ const vision = require('./vision');
 const nutri = require('./nutri');
 const chart = require('./chart');
 const foodTable = require('./foodtable');
+const glm = require('./glm');
 
 const router = express.Router();
 
@@ -455,7 +456,40 @@ router.get('/foods/search', async (req, res) => {
   // 按名称去重（本地优先）
   const seen = new Set(local.map((x) => x.name.toLowerCase()));
   const results = local.concat(offItems.filter((x) => !seen.has(x.name.toLowerCase()))).slice(0, 12);
-  res.json({ ok: true, results });
+  res.json({
+    ok: true,
+    results,
+    // 前端据此决定是否渐进追加 GLM 智能估算卡（结果太少时补一张，保证"搜什么都有"）
+    ai_estimate: results.length < 3 ? { endpoint: `/api/foods/ai-estimate?q=${encodeURIComponent(q)}` } : null,
+  });
+});
+
+// GLM 智能估算：任意中文食物名 → 每100g营养（本地表精确同名命中时直接复用，不调 LLM）
+const aiEstimateCache = new Map();
+router.get('/foods/ai-estimate', async (req, res) => {
+  const q = String(req.query.q || '').trim().slice(0, 40);
+  if (!q) return res.status(400).json({ ok: false, error: 'q 不能为空' });
+  if (aiEstimateCache.has(q)) return res.json({ ok: true, result: aiEstimateCache.get(q), cached: true });
+
+  // 本地表精确同名命中：直接复用，不花钱
+  const exact = foodTable.searchFoodTable(q, 1)[0];
+  if (exact && exact.name === q) {
+    const result = {
+      name: exact.name, kcal_per_100g: exact.kcal, protein_per_100g: exact.protein,
+      fat_per_100g: exact.fat, carb_per_100g: exact.carb, confidence: 'high',
+      source_detail: '本地营养表（估计值）',
+    };
+    aiEstimateCache.set(q, result);
+    return res.json({ ok: true, result, cached: false });
+  }
+
+  const est = await glm.estimateFoodMacros(q);
+  if (est) {
+    const result = { ...est, source_detail: `GLM 智能估算（${est.confidence === 'high' ? '高' : est.confidence === 'medium' ? '中' : '低'}确信度）` };
+    aiEstimateCache.set(q, result);
+    return res.json({ ok: true, result, cached: false });
+  }
+  res.json({ ok: true, result: null }); // 非食物或估算失败
 });
 
 // ---------- 条码快速通道（预包装食品直查，比拍照准） ----------
