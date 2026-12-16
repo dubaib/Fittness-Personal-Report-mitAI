@@ -524,6 +524,175 @@ router.get('/barcode/:code', async (req, res) => {
   });
 });
 
+// ---------- Muse 协作接口（外部 AI 助手：录入 + 数据接地对话） ----------
+// 认证同全站（Bearer 口令）；每日限额防 LLM 成本失控
+const museRate = { day: '', counts: {} };
+
+function museGate(res, kind, limit) {
+  const today = localDateStr();
+  if (museRate.day !== today) {
+    museRate.day = today;
+    museRate.counts = {};
+  }
+  museRate.counts[kind] = (museRate.counts[kind] || 0) + 1;
+  if (museRate.counts[kind] > limit) {
+    res.status(429).json({ ok: false, error: `Muse ${kind} 超出每日限额 ${limit} 次` });
+    return false;
+  }
+  return true;
+}
+
+// 三级营养解析：本地表精确 → OFF（lookupFood，含英文名兜底）→ GLM 估算
+async function resolveFoodItem(name, portionG) {
+  const portion = Math.min(5000, Math.max(0, Number(portionG) || 0));
+  const exact = foodTable.searchFoodTable(name, 1)[0];
+  if (exact && exact.name === String(name).trim()) {
+    return {
+      name: exact.name,
+      portion_g: portion,
+      kcal_per_100g: exact.kcal, protein_per_100g: exact.protein,
+      fat_per_100g: exact.fat, carb_per_100g: exact.carb,
+      source: 'local', source_detail: '本地营养表（估计值）', confidence: 0.8,
+    };
+  }
+  const lk = await nutri.lookupFood(name).catch(() => ({ ok: false }));
+  if (lk.ok && lk.product) {
+    const pr = lk.product;
+    return {
+      name,
+      portion_g: portion,
+      kcal_per_100g: pr.kcal100, protein_per_100g: pr.protein100,
+      fat_per_100g: pr.fat100, carb_per_100g: pr.carb100,
+      source: 'off', source_detail: `${pr.name}${pr.brand ? ` (${pr.brand})` : ''} #${pr.barcode}`, confidence: 0.9,
+    };
+  }
+  const est = await glm.estimateFoodMacros(name).catch(() => null);
+  if (est) {
+    return {
+      name: est.name || name,
+      portion_g: portion,
+      kcal_per_100g: est.kcal_per_100g, protein_per_100g: est.protein_per_100g,
+      fat_per_100g: est.fat_per_100g, carb_per_100g: est.carb_per_100g,
+      source: 'ai', source_detail: `GLM 智能估算（${est.confidence === 'high' ? '高' : est.confidence === 'medium' ? '中' : '低'}确信度）`, confidence: 0.7,
+    };
+  }
+  return null; // 无法解析
+}
+
+// 自描述接口清单：Muse 拉一次即知全貌
+router.get('/muse', (req, res) => {
+  res.json({
+    ok: true,
+    name: 'fit-app Muse 协作接口',
+    auth: '所有请求带请求头 Authorization: Bearer <ACCESS_TOKEN>（与登录口令相同）',
+    endpoints: {
+      read: {
+        'GET /api/today?date=YYYY-MM-DD': '当日饮食（餐次/条目/合计/目标），默认今天',
+        'GET /api/metrics/summary?date=': '健康指标有效值（含沿用标记 carry_forward / stale_days）',
+        'GET /api/report/data?date=': '报告视角的完整数据拼装（日报同源）',
+        'GET /api/exercise/log?date=': '当日运动详情（自由文本 + 截图提取摘要）',
+        'GET /api/reports': '历史 AI 报告存档列表',
+      },
+      write: {
+        'POST /api/metrics/values': '{date, values:{key:数值}} 健康指标批量打卡（覆盖式）',
+        'POST /api/exercise/log': '{date, notes, photos:[]} 运动详情（覆盖式）',
+        'POST /api/muse/meal': '{date?, time?, meal_type?, items:[{name, portion_g}]} 录入一餐——营养由后端三级解析（本地表→OFF→GLM），限额 50 次/天',
+        'POST /api/muse/chat': '{message} 数据接地对话：基于当日数据+近期报告回答 Muse 的问题/请求，限额 20 次/天',
+      },
+    },
+    meal_item_fields: '必填 name+portion_g；可选 per100g 值（缺省则自动解析）；meal_type: breakfast/lunch/dinner/snack/other',
+    chat_note: '回答 ≤300 字，引用具体数字，不做医疗诊断；历史报告会作为上下文注入以保持连贯',
+    rate_limits: { meal: '50/天', chat: '20/天', others: '与前端共用同一接口，无额外限制' },
+  });
+});
+
+// Muse 录入一餐：只需 name+portion_g，营养自动解析
+router.post('/muse/meal', express.json({ limit: '64kb' }), async (req, res) => {
+  if (!museGate(res, 'meal', 50)) return;
+  const b = req.body || {};
+  const itemsIn = Array.isArray(b.items) ? b.items.slice(0, 15) : [];
+  if (!itemsIn.length) {
+    return res.status(400).json({ ok: false, error: 'items 不能为空，格式 [{name:"牛肉面", portion_g:500}]' });
+  }
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(b.date || '')) ? String(b.date) : localDateStr();
+  const time = /^\d{2}:\d{2}$/.test(String(b.time || '')) ? String(b.time)
+    : new Date().toTimeString().slice(0, 5);
+
+  const resolved = [];
+  const failed = [];
+  await Promise.all(itemsIn.map(async (raw, i) => {
+    const name = String((raw && raw.name) || '').trim().slice(0, 60);
+    if (!name) return;
+    const it = await resolveFoodItem(name, raw && raw.portion_g).catch(() => null);
+    if (!it) { failed.push(name); return; }
+    resolved[i] = {
+      name,
+      portion_g: it.portion_g,
+      kcal_per_100g: it.kcal_per_100g,
+      protein_per_100g: it.protein_per_100g,
+      fat_per_100g: it.fat_per_100g,
+      carb_per_100g: it.carb_per_100g,
+      kcal: db.round1((it.kcal_per_100g * it.portion_g) / 100),
+      source: it.source === 'off' ? 'off' : 'vision', // db 层只认 off/vision
+      source_detail: it.source_detail,
+      confidence: it.confidence,
+      note: 'Muse 录入',
+      user_adjusted: false,
+    };
+  }));
+  const items = resolved.filter(Boolean);
+  if (!items.length) {
+    return res.status(400).json({ ok: false, error: `所有条目都无法解析营养：${failed.join('、') || '空'}` });
+  }
+  const id = db.createMeal({
+    eaten_at: `${date}T${time}`,
+    meal_type: b.meal_type,
+    photo_path: null,
+    notes: 'Muse 录入',
+    items,
+  });
+  const meal = db.getMeal(id);
+  res.json({
+    ok: true,
+    id,
+    date,
+    time,
+    items: items.map((it) => ({ name: it.name, portion_g: it.portion_g, kcal: it.kcal, source: it.source, resolved_from: it.source_detail })),
+    totals: { kcal: meal.total_kcal, protein_g: meal.total_protein, fat_g: meal.total_fat, carbs_g: meal.total_carbs },
+    failed,
+  });
+});
+
+// Muse 数据接地对话：基于当日数据 + 近期报告回答问题/请求建议
+router.post('/muse/chat', express.json({ limit: '16kb' }), async (req, res) => {
+  if (!museGate(res, 'chat', 20)) return;
+  const message = String((req.body && req.body.message) || '').trim().slice(0, 500);
+  if (!message) return res.status(400).json({ ok: false, error: 'message 不能为空' });
+
+  const today = localDateStr();
+  const data = report.buildDailyData(today);
+  const history = db.recentReports('daily', 1, 350).concat(db.recentReports('morning', 1, 250));
+  const historyText = history.map((r) => `【${r.date}】${r.markdown}`).join('\n---\n');
+  const system = `Muse 是用户的另一位 AI 助手，与你（饮食健康教练）协作监督用户。现在 Muse 向你提问/请求，请结合数据回答。
+${report.TIME_GUARD}
+输出简体中文，≤300 字，引用具体数字，给出 Muse 可直接转达给用户的可执行建议；与近期报告衔接，不要重复。
+另外：如果 Muse 的请求涉及"推送/提醒用户"，告诉它直接把你的回复转达即可（你无法触达用户，Muse 可以）。`;
+  const user = `Muse 的消息：${message}
+
+当前数据（${today}）：
+${JSON.stringify(data)}
+
+近期报告：
+${historyText || '（暂无）'}`;
+
+  try {
+    const reply = await glm.chatText(system, user, { temperature: 0.4, timeoutMs: 60000 });
+    res.json({ ok: true, reply });
+  } catch (err) {
+    res.status(502).json({ ok: false, error: `GLM 调用失败: ${err.message}` });
+  }
+});
+
 // ---------- 报告存档与趋势（透明 + 前端历史页用） ----------
 router.get('/reports', (req, res) => {
   res.json({ ok: true, reports: db.listReports(30) });

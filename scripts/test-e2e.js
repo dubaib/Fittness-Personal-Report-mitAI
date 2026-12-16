@@ -342,6 +342,27 @@ async function main() {
   r = await req('GET', '/api/foods/ai-estimate?q=' + encodeURIComponent('鸡蛋'));
   check('同名估算走缓存(cached)', r.status === 200 && r.data.cached === true, JSON.stringify(r.data).slice(0, 80));
 
+  console.log('\n[P] Muse 协作接口');
+  r = await req('GET', '/api/muse');
+  check('接口清单 200 且含四类端点', r.status === 200 && r.data.ok
+    && r.data.endpoints && r.data.endpoints.read && r.data.endpoints.write,
+    JSON.stringify(r.data).slice(0, 120));
+  r = await req('POST', '/api/muse/meal', {
+    meal_type: 'dinner',
+    items: [{ name: '宫保鸡丁', portion_g: 300 }, { name: '米饭', portion_g: 200 }],
+  });
+  check('Muse 录餐自动解析营养', r.status === 200 && r.data.ok && r.data.items.length === 2
+    && r.data.totals.kcal > 100, JSON.stringify(r.data).slice(0, 250));
+  check('解析来源标注正确', r.data.items.every((x) => x.source === 'off' || x.source === 'vision'),
+    JSON.stringify(r.data.items));
+  const museMealId = r.data.id;
+  check('当日合计已包含 Muse 餐', (await req('GET', `/api/today?date=${localDate()}`)).data.totals.kcal >= r.data.totals.kcal);
+  r = await req('DELETE', `/api/meals/${museMealId}`);
+  check('清理 Muse 测试餐', r.status === 200);
+  r = await req('POST', '/api/muse/chat', { message: '用一句话告诉我今天中午该注意什么饮食' });
+  check('数据接地对话有回复', r.status === 200 && r.data.ok && typeof r.data.reply === 'string' && r.data.reply.length > 10,
+    JSON.stringify(r.data).slice(0, 150));
+
   console.log(`\n结果: ${pass} PASS / ${failCount} FAIL`);
   process.exit(failCount ? 1 : 0);
 }

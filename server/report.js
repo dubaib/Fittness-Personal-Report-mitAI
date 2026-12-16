@@ -309,6 +309,7 @@ async function pushWeeklyReport() {
 }
 
 module.exports = {
+  TIME_GUARD,
   buildDailyData,
   buildWeeklyData,
   buildMorningData,
