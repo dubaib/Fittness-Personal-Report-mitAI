@@ -1,7 +1,8 @@
 'use strict';
-// 单用户访问口令鉴权：cookie（HttpOnly）或 Authorization: Bearer
+// 单用户认证：访问口令（Cookie 会话 / 主 Bearer）+ 可签发的 API 令牌（外部 AI 助手）
 const crypto = require('node:crypto');
 const config = require('./config');
+const db = require('./db');
 
 const COOKIE_NAME = 'fit_token';
 
@@ -33,20 +34,44 @@ function parseCookies(req) {
   return out;
 }
 
-function isAuthed(req) {
-  if (!config.accessToken) return true; // 未配置口令 = 鉴权关闭（仅限本机调试）
+// 三态认证：① 浏览器 Cookie 会话（主口令）② Bearer = 主口令 ③ Bearer = 已签发的 API 令牌
+// 返回 {authed, method, scopes?, tokenId?, name?}；scopes: read_write | read
+function authenticate(req) {
+  if (!config.accessToken) return { authed: true, method: 'none', scopes: 'read_write' }; // 未配置口令 = 鉴权关闭（仅限本机调试）
   const cookies = parseCookies(req);
-  if (tokenEquals(cookies[COOKIE_NAME], config.accessToken)) return true;
+  if (tokenEquals(cookies[COOKIE_NAME], config.accessToken)) {
+    return { authed: true, method: 'cookie', scopes: 'read_write' };
+  }
   const auth = req.headers.authorization || '';
   if (auth.startsWith('Bearer ')) {
-    return tokenEquals(auth.slice(7), config.accessToken);
+    const bearer = auth.slice(7);
+    if (tokenEquals(bearer, config.accessToken)) {
+      return { authed: true, method: 'master', scopes: 'read_write' };
+    }
+    // API 令牌：sha256 后查库（未命中 = 无效/已吊销）
+    const hash = crypto.createHash('sha256').update(bearer).digest('hex');
+    const t = db.verifyApiTokenByHash(hash);
+    if (t) {
+      return { authed: true, method: 'api', tokenId: t.id, name: t.name, scopes: t.scopes };
+    }
   }
-  return false;
+  return { authed: false };
+}
+
+function isAuthed(req) {
+  return authenticate(req).authed;
 }
 
 function requireAuth(req, res, next) {
   if (isAuthed(req)) return next();
   res.status(401).json({ ok: false, error: '未登录或口令无效' });
+}
+
+// 令牌管理只认主凭证（Cookie / 主 Bearer）——API 令牌不得签发新令牌
+function requireMaster(req, res, next) {
+  const a = authenticate(req);
+  if (a.authed && (a.method === 'cookie' || a.method === 'master' || a.method === 'none')) return next();
+  res.status(403).json({ ok: false, error: '令牌管理仅限主口令（浏览器登录或主 Bearer）' });
 }
 
 // ---------- 登录限速（公网防爆破） ----------
@@ -118,4 +143,4 @@ function me(req, res) {
   res.json({ ok: true, authed: isAuthed(req), needToken: !!config.accessToken });
 }
 
-module.exports = { requireAuth, login, logout, me, COOKIE_NAME, isAuthed };
+module.exports = { requireAuth, requireMaster, authenticate, login, logout, me, COOKIE_NAME, isAuthed };

@@ -106,6 +106,18 @@ CREATE TABLE IF NOT EXISTS reports (
 );
 
 CREATE INDEX IF NOT EXISTS idx_reports_type_date ON reports(type, date);
+
+-- API 令牌（给外部 AI 助手签发独立凭证）：服务端只存 sha256 哈希，明文只在创建时返回一次
+CREATE TABLE IF NOT EXISTS api_tokens (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  name         TEXT NOT NULL,                -- 令牌名称（如 "Muse"）
+  token_hash   TEXT NOT NULL UNIQUE,         -- sha256(明文) hex
+  prefix       TEXT NOT NULL,                -- 明文前缀（识别用，非敏感）
+  scopes       TEXT NOT NULL DEFAULT 'read_write', -- read_write | read
+  revoked      INTEGER NOT NULL DEFAULT 0,   -- 1=已吊销（保留行做审计）
+  created_at   TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  last_used_at TEXT
+);
 `);
 
 // ---- 数值清洗：任何非有限数都归 0，防 NaN 污染（交接文档教训 #3） ----
@@ -540,6 +552,53 @@ function getReport(id) {
   return db.prepare('SELECT * FROM reports WHERE id = ?').get(id);
 }
 
+// ============ API 令牌（外部 AI 助手独立凭证） ============
+const crypto = require('node:crypto');
+
+// 签发新令牌：明文只在这里生成并返回一次，服务端落库的是 sha256 哈希
+function createApiToken(name, scopes = 'read_write') {
+  const cleanName = String(name || '').trim().slice(0, 30);
+  if (!cleanName) return null;
+  const scope = scopes === 'read' ? 'read' : 'read_write';
+  const plaintext = 'fit_' + crypto.randomBytes(24).toString('base64url');
+  const hash = crypto.createHash('sha256').update(plaintext).digest('hex');
+  const prefix = plaintext.slice(0, 10);
+  const info = db.prepare(`
+    INSERT INTO api_tokens (name, token_hash, prefix, scopes) VALUES (?, ?, ?, ?)
+  `).run(cleanName, hash, prefix, scope);
+  return { id: info.lastInsertRowid, name: cleanName, prefix, scopes: scope, token: plaintext };
+}
+
+function listApiTokens() {
+  return db.prepare(`
+    SELECT id, name, prefix, scopes, revoked, created_at, last_used_at
+    FROM api_tokens ORDER BY created_at DESC, id DESC
+  `).all();
+}
+
+// 吊销（软删除，保留审计行）；再次吊销已吊销的 = 彻底清除该行
+function revokeApiToken(id) {
+  const row = db.prepare('SELECT id, revoked FROM api_tokens WHERE id = ?').get(id);
+  if (!row) return null;
+  if (row.revoked) {
+    db.prepare('DELETE FROM api_tokens WHERE id = ?').run(id);
+    return { purged: true };
+  }
+  db.prepare('UPDATE api_tokens SET revoked = 1 WHERE id = ?').run(id);
+  return { revoked: true };
+}
+
+// 按明文验证：命中且未吊销则返回令牌信息并节流更新 last_used_at（60 秒内不重复写库）
+function verifyApiTokenByHash(hash) {
+  const row = db.prepare('SELECT id, name, scopes, revoked, last_used_at FROM api_tokens WHERE token_hash = ?').get(hash);
+  if (!row || row.revoked) return null;
+  db.prepare(`
+    UPDATE api_tokens SET last_used_at = datetime('now','localtime')
+    WHERE id = ? AND (last_used_at IS NULL OR last_used_at < datetime('now','-60 seconds','localtime'))
+  `).run(row.id);
+  return { id: row.id, name: row.name, scopes: row.scopes };
+}
+
 seedMetricDefs(); // 首次启动预置常用指标（表为空时才写入）
 
 module.exports = {
@@ -573,4 +632,8 @@ module.exports = {
   recentReports,
   listReports,
   getReport,
+  createApiToken,
+  listApiTokens,
+  revokeApiToken,
+  verifyApiTokenByHash,
 };

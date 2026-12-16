@@ -7,6 +7,7 @@ const express = require('express');
 const config = require('./config');
 const auth = require('./auth');
 const db = require('./db');
+const { authenticate } = auth;
 const vision = require('./vision');
 const nutri = require('./nutri');
 const chart = require('./chart');
@@ -72,8 +73,24 @@ router.get('/chart', async (req, res) => {
 // 以下全部需要口令
 router.use(auth.requireAuth);
 
+// 写操作 scope 守卫：read 令牌只读，read_write / 主凭证可写（覆盖 POST/PATCH/DELETE）
+function requireWriteScope(req, res, next) {
+  const a = authenticate(req);
+  if (a.authed && a.method === 'api' && a.scopes !== 'read_write') {
+    return res.status(403).json({ ok: false, error: '该令牌为只读（read），写操作需要 read_write 令牌' });
+  }
+  next();
+}
+
+// 令牌管理与报告触发只认主凭证（Cookie / 主 Bearer）——API 令牌不得签发新令牌、不得触发推送
+function requireMaster(req, res, next) {
+  const a = authenticate(req);
+  if (a.authed && a.method !== 'api') return next();
+  res.status(403).json({ ok: false, error: '该操作仅限主口令（浏览器登录或主 Bearer）' });
+}
+
 // ---------- 拍照识别：保存照片 -> 视觉识别 -> nutri-mcp 逐项查热量 ----------
-router.post('/analyze', express.raw({ type: () => true, limit: '12mb' }), async (req, res) => {
+router.post('/analyze', requireWriteScope, express.raw({ type: () => true, limit: '12mb' }), async (req, res) => {
   const buf = Buffer.isBuffer(req.body) ? req.body : null;
   if (!buf || buf.length < 100) {
     return res.status(400).json({ ok: false, error: '缺少图片数据' });
@@ -179,7 +196,7 @@ router.post('/analyze', express.raw({ type: () => true, limit: '12mb' }), async 
 });
 
 // ---------- 保存餐记录（含用户修正后的分量） ----------
-router.post('/meals', express.json({ limit: '256kb' }), (req, res) => {
+router.post('/meals', requireWriteScope, express.json({ limit: '256kb' }), (req, res) => {
   const b = req.body || {};
   if (!Array.isArray(b.items) || b.items.length === 0) {
     return res.status(400).json({ ok: false, error: 'items 不能为空' });
@@ -253,7 +270,7 @@ router.get('/meals/:id', (req, res) => {
   res.json({ ok: true, meal });
 });
 
-router.patch('/meals/:id/items/:itemId', express.json({ limit: '8kb' }), (req, res) => {
+router.patch('/meals/:id/items/:itemId', requireWriteScope, express.json({ limit: '8kb' }), (req, res) => {
   const portion = Number(req.body && req.body.portion_g);
   if (!Number.isFinite(portion) || portion < 0 || portion > 10000) {
     return res.status(400).json({ ok: false, error: 'portion_g 需为 0~10000 的数字' });
@@ -268,7 +285,7 @@ router.patch('/meals/:id/items/:itemId', express.json({ limit: '8kb' }), (req, r
   });
 });
 
-router.delete('/meals/:id', (req, res) => {
+router.delete('/meals/:id', requireWriteScope, (req, res) => {
   const photoPath = db.deleteMeal(Number(req.params.id));
   // db.deleteMeal: 找不到返回 false；找到返回 photo_path（可能为 null=无照片）
   if (photoPath === false) return res.status(404).json({ ok: false, error: '记录不存在' });
@@ -321,7 +338,7 @@ router.delete('/metrics/defs/:key', (req, res) => {
 });
 
 // 批量保存某日数值（重复保存 = 覆盖）
-router.post('/metrics/values', express.json({ limit: '64kb' }), (req, res) => {
+router.post('/metrics/values', requireWriteScope, express.json({ limit: '64kb' }), (req, res) => {
   const { date, values } = req.body || {};
   const d = /^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) ? String(date) : null;
   if (!d) return res.status(400).json({ ok: false, error: 'date 需为 YYYY-MM-DD' });
@@ -376,7 +393,7 @@ router.post('/exercise/photo', express.raw({ type: () => true, limit: '12mb' }),
 });
 
 // 保存某日运动详情（覆盖式）
-router.post('/exercise/log', express.json({ limit: '32kb' }), (req, res) => {
+router.post('/exercise/log', requireWriteScope, express.json({ limit: '32kb' }), (req, res) => {
   const b = req.body || {};
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(b.date || '')) ? String(b.date) : null;
   if (!date) return res.status(400).json({ ok: false, error: 'date 需为 YYYY-MM-DD' });
@@ -402,19 +419,19 @@ router.get('/report/data', (req, res) => {
 });
 
 // 手动推送今日日报（可选 date，供补发/测试）
-router.post('/report/daily', express.json({ limit: '4kb' }), async (req, res) => {
+router.post('/report/daily', requireMaster, express.json({ limit: '4kb' }), async (req, res) => {
   const r = await report.pushDailyReport(req.body && req.body.date);
   res.json(r);
 });
 
 // 手动推送本周周报
-router.post('/report/weekly', async (req, res) => {
+router.post('/report/weekly', requireMaster, async (req, res) => {
   const r = await report.pushWeeklyReport();
   res.json(r);
 });
 
 // 手动推送晨间建议（测试用；定时任务每天 7:00 自动执行）
-router.post('/report/morning', async (req, res) => {
+router.post('/report/morning', requireMaster, async (req, res) => {
   const r = await report.pushMorningReport();
   res.json(r);
 });
@@ -524,6 +541,31 @@ router.get('/barcode/:code', async (req, res) => {
   });
 });
 
+// ---------- API 令牌管理（主凭证专属；服务端只存哈希，明文只返回一次） ----------
+router.get('/tokens', requireMaster, (req, res) => {
+  res.json({ ok: true, tokens: db.listApiTokens() });
+});
+
+router.post('/tokens', requireMaster, express.json({ limit: '8kb' }), (req, res) => {
+  const { name, scopes } = req.body || {};
+  const created = db.createApiToken(name, scopes);
+  if (!created) return res.status(400).json({ ok: false, error: '令牌名称不能为空' });
+  res.json({
+    ok: true,
+    id: created.id,
+    name: created.name,
+    scopes: created.scopes,
+    prefix: created.prefix,
+    token: created.token, // ⚠️ 明文只返回这一次，服务端只存 sha256 哈希
+  });
+});
+
+router.delete('/tokens/:id', requireMaster, (req, res) => {
+  const r = db.revokeApiToken(Number(req.params.id));
+  if (r === null) return res.status(404).json({ ok: false, error: '令牌不存在' });
+  res.json({ ok: true, ...r }); // {revoked:true} 或 {purged:true}（彻底删除已吊销行）
+});
+
 // ---------- Muse 协作接口（外部 AI 助手：录入 + 数据接地对话） ----------
 // 认证同全站（Bearer 口令）；每日限额防 LLM 成本失控
 const museRate = { day: '', counts: {} };
@@ -603,12 +645,13 @@ router.get('/muse', (req, res) => {
     meal_item_fields: '必填 name+portion_g；营养可选（自带则用 Muse 的分析，缺省自动解析）；meal_type: breakfast/lunch/dinner/snack/other；自带营养条目 source=muse',
     chat_note: '回答 ≤300 字，引用具体数字，不做医疗诊断；历史报告会作为上下文注入以保持连贯',
     rate_limits: { meal: '50/天', chat: '20/天', others: '与前端共用同一接口，无额外限制' },
+    tokens_note: '多 AI 协作可为每个助手签发独立 API 令牌（可命名 / scope=read 或 read_write / 独立吊销，服务端只存哈希，明文只显示一次）——管理员用主凭证 POST /api/tokens {name, scopes} 创建，GET /api/tokens 列表，DELETE /api/tokens/:id 吊销',
   });
 });
 
 // Muse 录入一餐：name+portion_g 必填；可选自带营养（Muse 自己分析，跳过服务端解析、零 GLM 费用）
 // 自带营养两种形态：① per100g 字段（kcal_per_100g 等）② 整份值（kcal/protein/fat/carb，按 portion 换算）
-router.post('/muse/meal', express.json({ limit: '64kb' }), async (req, res) => {
+router.post('/muse/meal', requireWriteScope, express.json({ limit: '64kb' }), async (req, res) => {
   if (!museGate(res, 'meal', 50)) return;
   const b = req.body || {};
   const itemsIn = Array.isArray(b.items) ? b.items.slice(0, 15) : [];
@@ -711,7 +754,7 @@ router.post('/muse/meal', express.json({ limit: '64kb' }), async (req, res) => {
 });
 
 // Muse 数据接地对话：基于当日数据 + 近期报告回答问题/请求建议
-router.post('/muse/chat', express.json({ limit: '16kb' }), async (req, res) => {
+router.post('/muse/chat', requireWriteScope, express.json({ limit: '16kb' }), async (req, res) => {
   if (!museGate(res, 'chat', 20)) return;
   const message = String((req.body && req.body.message) || '').trim().slice(0, 500);
   if (!message) return res.status(400).json({ ok: false, error: 'message 不能为空' });
