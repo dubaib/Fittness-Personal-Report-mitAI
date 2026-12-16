@@ -410,6 +410,26 @@ async function main() {
     check('清理令牌测试餐', r.status === 200);
   }
 
+  console.log('\n[R] Muse 计划帖');
+  const planMd = '**本周复盘**：饮食记录完整。\n**下周计划**：热量控制在 1800~2000 千卡，有氧 2 次。';
+  r = await req('POST', '/api/muse/plan', {
+    title: 'e2e 测试计划',
+    markdown: planMd,
+  });
+  check('Muse 发布计划 200', r.status === 200 && r.data.ok, JSON.stringify(r.data).slice(0, 150));
+  const planId = r.data.id;
+  r = await req('POST', '/api/muse/plan', { markdown: '' });
+  check('空 markdown 400', r.status === 400, `got ${r.status}`);
+  r = await req('GET', '/api/muse/posts');
+  const latest = (r.data.posts || [])[0];
+  check('计划帖列表含最新发布', r.status === 200 && latest && latest.id === planId
+    && latest.markdown.includes('下周计划') && latest.kind === 'weekly-plan',
+    JSON.stringify(latest || {}).slice(0, 150));
+  r = await req('DELETE', `/api/muse/posts/${planId}`);
+  check('清理测试计划帖', r.status === 200 && r.data.ok === true);
+  r = await req('GET', '/api/muse/posts');
+  check('清理后列表已移除', !(r.data.posts || []).some((p) => p.id === planId));
+
   console.log(`\n结果: ${pass} PASS / ${failCount} FAIL`);
   process.exit(failCount ? 1 : 0);
 }

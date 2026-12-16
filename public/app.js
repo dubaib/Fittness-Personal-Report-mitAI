@@ -59,6 +59,7 @@ function showApp() {
   loadMetrics();
   loadExercise();
   initHistory();
+  loadMusePlan();
 }
 
 $('loginForm').addEventListener('submit', async (e) => {
@@ -807,6 +808,38 @@ $('manualEntryBtn').addEventListener('click', () => {
   $('editorCard').scrollIntoView({ behavior: 'smooth' });
   $('foodSearchInput').focus();
 });
+
+// ---------- Muse 计划卡 ----------
+let musePosts = [];
+
+function renderMusePlan() {
+  const sel = $('musePlanSelect');
+  const box = $('musePlanContent');
+  if (!musePosts.length) {
+    sel.innerHTML = '';
+    sel.classList.add('hidden');
+    box.textContent = '还没有 Muse 计划。Muse 每周日会通过协作接口发布复盘与下周计划。';
+    return;
+  }
+  sel.classList.remove('hidden');
+  const prev = sel.value;
+  sel.innerHTML = musePosts.map((p, i) =>
+    `<option value="${p.id}">${escapeHtml(p.title)}（${p.date}）</option>`).join('');
+  sel.value = prev && musePosts.some((p) => String(p.id) === prev) ? prev : String(musePosts[0].id);
+  const post = musePosts.find((p) => String(p.id) === sel.value) || musePosts[0];
+  // 转义后做极简 markdown：**粗体**，其余原样保留换行
+  const html = escapeHtml(post.markdown).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
+  box.innerHTML = html;
+}
+
+async function loadMusePlan() {
+  const { status, data } = await api('/api/muse/posts');
+  if (status !== 200 || !data || !data.ok) return;
+  musePosts = data.posts || [];
+  renderMusePlan();
+}
+
+$('musePlanSelect').addEventListener('change', renderMusePlan);
 
 // ---------- 历史趋势 ----------
 async function initHistory() {

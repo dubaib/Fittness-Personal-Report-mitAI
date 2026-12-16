@@ -644,9 +644,38 @@ router.get('/muse', (req, res) => {
     },
     meal_item_fields: '必填 name+portion_g；营养可选（自带则用 Muse 的分析，缺省自动解析）；meal_type: breakfast/lunch/dinner/snack/other；自带营养条目 source=muse',
     chat_note: '回答 ≤300 字，引用具体数字，不做医疗诊断；历史报告会作为上下文注入以保持连贯',
-    rate_limits: { meal: '50/天', chat: '20/天', others: '与前端共用同一接口，无额外限制' },
+    plan_note: 'POST /api/muse/plan {date?, title?, markdown} 发布周计划/建议帖 → 展示在网站"📋 Muse 计划"卡片；限额 10/天。建议结构：本周复盘 → 下周饮食计划 → 下周运动计划 → 健康目标跟进（引用具体数字）',
+    rate_limits: { meal: '50/天', chat: '20/天', plan: '10/天', others: '与前端共用同一接口，无额外限制' },
     tokens_note: '多 AI 协作可为每个助手签发独立 API 令牌（可命名 / scope=read 或 read_write / 独立吊销，服务端只存哈希，明文只显示一次）——管理员用主凭证 POST /api/tokens {name, scopes} 创建，GET /api/tokens 列表，DELETE /api/tokens/:id 吊销',
   });
+});
+
+// Muse 计划/建议帖：发布到网站展示
+router.post('/muse/plan', requireWriteScope, express.json({ limit: '32kb' }), (req, res) => {
+  if (!museGate(res, 'plan', 10)) return;
+  const b = req.body || {};
+  try {
+    const post = db.saveMusePost({
+      date: b.date || localDateStr(),
+      kind: b.kind,
+      title: b.title,
+      markdown: b.markdown,
+    });
+    res.json({ ok: true, id: post.id, date: post.date, title: post.title });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message });
+  }
+});
+
+// 计划帖列表（前端卡片读这里，markdown 全文带上）
+router.get('/muse/posts', (req, res) => {
+  const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 20));
+  res.json({ ok: true, posts: db.listMusePosts(limit) });
+});
+
+// 删除计划帖（发错/清理用）
+router.delete('/muse/posts/:id', requireWriteScope, (req, res) => {
+  res.json({ ok: db.deleteMusePost(Number(req.params.id)) });
 });
 
 // Muse 录入一餐：name+portion_g 必填；可选自带营养（Muse 自己分析，跳过服务端解析、零 GLM 费用）

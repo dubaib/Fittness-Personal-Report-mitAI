@@ -118,6 +118,16 @@ CREATE TABLE IF NOT EXISTS api_tokens (
   created_at   TEXT NOT NULL DEFAULT (datetime('now','localtime')),
   last_used_at TEXT
 );
+
+-- Muse（外部 AI 助手）发布的计划/建议帖：展示在网站"📋 Muse 计划"卡片
+CREATE TABLE IF NOT EXISTS muse_posts (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  date       TEXT NOT NULL,                -- 归属日期 YYYY-MM-DD
+  kind       TEXT NOT NULL DEFAULT 'weekly-plan', -- weekly-plan | note
+  title      TEXT NOT NULL,
+  markdown   TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
 `);
 
 // ---- 数值清洗：任何非有限数都归 0，防 NaN 污染（交接文档教训 #3） ----
@@ -599,6 +609,37 @@ function verifyApiTokenByHash(hash) {
   return { id: row.id, name: row.name, scopes: row.scopes };
 }
 
+// ============ Muse 计划帖 ============
+function saveMusePost({ date, kind, title, markdown }) {
+  const d = /^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) ? String(date) : null;
+  if (!d) throw new Error('日期格式应为 YYYY-MM-DD');
+  const md = String(markdown || '').trim().slice(0, 8000);
+  if (!md) throw new Error('markdown 不能为空');
+  const k = kind === 'note' ? 'note' : 'weekly-plan'; // 缺省视为周计划（主用例）
+  const titleClean = String(title || `${d} ${k === 'weekly-plan' ? '计划' : '笔记'}`).trim().slice(0, 120) || `${d} 计划`;
+  const info = db.prepare(`
+    INSERT INTO muse_posts (date, kind, title, markdown) VALUES (?, ?, ?, ?)
+  `).run(d, k, titleClean, md);
+  return { id: info.lastInsertRowid, date: d, kind: k, title: titleClean, markdown: md };
+}
+
+function listMusePosts(limit = 20) {
+  return db.prepare('SELECT id, date, kind, title, markdown, created_at FROM muse_posts ORDER BY created_at DESC, id DESC LIMIT ?')
+    .all(limit);
+}
+
+function latestMusePost(kind = 'weekly-plan') {
+  return db.prepare(`
+    SELECT id, date, kind, title, markdown, created_at FROM muse_posts
+    WHERE kind = ? ORDER BY created_at DESC, id DESC LIMIT 1
+  `).get(kind) || null;
+}
+
+function deleteMusePost(id) {
+  const info = db.prepare('DELETE FROM muse_posts WHERE id = ?').run(id);
+  return info.changes > 0;
+}
+
 seedMetricDefs(); // 首次启动预置常用指标（表为空时才写入）
 
 module.exports = {
@@ -636,4 +677,8 @@ module.exports = {
   listApiTokens,
   revokeApiToken,
   verifyApiTokenByHash,
+  saveMusePost,
+  listMusePosts,
+  latestMusePost,
+  deleteMusePost,
 };
