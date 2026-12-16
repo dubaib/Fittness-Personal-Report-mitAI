@@ -349,12 +349,20 @@ async function main() {
     JSON.stringify(r.data).slice(0, 120));
   r = await req('POST', '/api/muse/meal', {
     meal_type: 'dinner',
-    items: [{ name: '宫保鸡丁', portion_g: 300 }, { name: '米饭', portion_g: 200 }],
+    items: [
+      { name: '宫保鸡丁', portion_g: 300 },                                              // 无营养 → 自动解析
+      { name: 'Muse自定义饮品A', portion_g: 250, kcal_per_100g: 45, protein_per_100g: 1.2, fat_per_100g: 0.5, carb_per_100g: 10 },  // 自带每100g
+      { name: 'Muse自定义简餐B', portion_g: 400, kcal: 640, protein: 25, fat: 20, carb: 80 },                       // 自带整份值
+    ],
   });
-  check('Muse 录餐自动解析营养', r.status === 200 && r.data.ok && r.data.items.length === 2
-    && r.data.totals.kcal > 100, JSON.stringify(r.data).slice(0, 250));
-  check('解析来源标注正确', r.data.items.every((x) => x.source === 'off' || x.source === 'vision'),
-    JSON.stringify(r.data.items));
+  check('Muse 录餐：解析/自带per100g/自带整份 三形态全过', r.status === 200 && r.data.ok && r.data.items.length === 3,
+    JSON.stringify(r.data).slice(0, 300));
+  check('自带 per100g 形态 source=muse 且 kcal 正确',
+    r.data.items[1].source === 'muse' && Math.abs(r.data.items[1].kcal - 112.5) < 0.2,
+    JSON.stringify(r.data.items[1]));
+  check('自带整份值形态换算正确', r.data.items[2].source === 'muse' && r.data.items[2].kcal === 640
+    && Math.abs(r.data.items[2].kcal_per_100g - 160) < 0.1,
+    JSON.stringify(r.data.items[2]));
   const museMealId = r.data.id;
   check('当日合计已包含 Muse 餐', (await req('GET', `/api/today?date=${localDate()}`)).data.totals.kcal >= r.data.totals.kcal);
   r = await req('DELETE', `/api/meals/${museMealId}`);

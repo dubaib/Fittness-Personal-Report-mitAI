@@ -206,7 +206,7 @@ function createMeal({ eaten_at, meal_type, photo_path, vision_json, notes, items
       fat_per_100g: Math.max(0, fin(raw.fat_per_100g)),
       carb_per_100g: Math.max(0, fin(raw.carb_per_100g)),
       kcal: Math.max(0, fin(raw.kcal)),
-      source: raw.source === 'off' ? 'off' : 'vision',
+      source: raw.source === 'off' ? 'off' : raw.source === 'muse' ? 'muse' : 'vision',
       source_detail: raw.source_detail ? String(raw.source_detail).slice(0, 200) : null,
       confidence: fin(raw.confidence, 0) > 0 ? Math.min(1, fin(raw.confidence)) : null,
       note: raw.note ? String(raw.note).slice(0, 200) : null,

@@ -596,17 +596,18 @@ router.get('/muse', (req, res) => {
       write: {
         'POST /api/metrics/values': '{date, values:{key:数值}} 健康指标批量打卡（覆盖式）',
         'POST /api/exercise/log': '{date, notes, photos:[]} 运动详情（覆盖式）',
-        'POST /api/muse/meal': '{date?, time?, meal_type?, items:[{name, portion_g}]} 录入一餐——营养由后端三级解析（本地表→OFF→GLM），限额 50 次/天',
+        'POST /api/muse/meal': '录入一餐，限额 50 次/天。items 每项三种形态：① {name, portion_g} —— 营养由后端三级解析（本地表→OFF→GLM）② {name, portion_g, kcal_per_100g, protein_per_100g, fat_per_100g, carb_per_100g} —— Muse 自带每100g营养（跳过解析、零 GLM 费用）③ {name, portion_g, kcal, protein, fat, carb} —— Muse 给整份营养值（自动换算每100g）。三种形态可混用',
         'POST /api/muse/chat': '{message} 数据接地对话：基于当日数据+近期报告回答 Muse 的问题/请求，限额 20 次/天',
       },
     },
-    meal_item_fields: '必填 name+portion_g；可选 per100g 值（缺省则自动解析）；meal_type: breakfast/lunch/dinner/snack/other',
+    meal_item_fields: '必填 name+portion_g；营养可选（自带则用 Muse 的分析，缺省自动解析）；meal_type: breakfast/lunch/dinner/snack/other；自带营养条目 source=muse',
     chat_note: '回答 ≤300 字，引用具体数字，不做医疗诊断；历史报告会作为上下文注入以保持连贯',
     rate_limits: { meal: '50/天', chat: '20/天', others: '与前端共用同一接口，无额外限制' },
   });
 });
 
-// Muse 录入一餐：只需 name+portion_g，营养自动解析
+// Muse 录入一餐：name+portion_g 必填；可选自带营养（Muse 自己分析，跳过服务端解析、零 GLM 费用）
+// 自带营养两种形态：① per100g 字段（kcal_per_100g 等）② 整份值（kcal/protein/fat/carb，按 portion 换算）
 router.post('/muse/meal', express.json({ limit: '64kb' }), async (req, res) => {
   if (!museGate(res, 'meal', 50)) return;
   const b = req.body || {};
@@ -618,12 +619,58 @@ router.post('/muse/meal', express.json({ limit: '64kb' }), async (req, res) => {
   const time = /^\d{2}:\d{2}$/.test(String(b.time || '')) ? String(b.time)
     : new Date().toTimeString().slice(0, 5);
 
+  const sane = (v, max = 1000) => (Number.isFinite(Number(v)) && Number(v) >= 0 && Number(v) <= max ? Number(v) : null);
+
   const resolved = [];
   const failed = [];
   await Promise.all(itemsIn.map(async (raw, i) => {
     const name = String((raw && raw.name) || '').trim().slice(0, 60);
     if (!name) return;
-    const it = await resolveFoodItem(name, raw && raw.portion_g).catch(() => null);
+    const portion = sane(raw && raw.portion_g, 5000);
+    if (portion === null || portion <= 0) { failed.push(`${name}(分量非法)`); return; }
+
+    // 自带营养形态①：每100g 全套
+    const p100 = sane(raw.kcal_per_100g);
+    if (p100 !== null && p100 > 0) {
+      resolved[i] = {
+        name,
+        portion_g: portion,
+        kcal_per_100g: p100,
+        protein_per_100g: sane(raw.protein_per_100g) ?? 0,
+        fat_per_100g: sane(raw.fat_per_100g) ?? 0,
+        carb_per_100g: sane(raw.carb_per_100g) ?? 0,
+        kcal: db.round1((p100 * portion) / 100),
+        source: 'muse',
+        source_detail: 'Muse 自带营养分析',
+        confidence: 1,
+        note: 'Muse 录入（自带营养）',
+        user_adjusted: false,
+      };
+      return;
+    }
+    // 自带营养形态②：整份值 → 换算每100g
+    const totKcal = sane(raw.kcal);
+    if (totKcal !== null && totKcal > 0) {
+      const per = (v) => (portion > 0 ? Math.round((((Number(v) || 0) * 100) / portion) * 10) / 10 : 0);
+      resolved[i] = {
+        name,
+        portion_g: portion,
+        kcal_per_100g: per(totKcal),
+        protein_per_100g: per(sane(raw.protein) ?? 0),
+        fat_per_100g: per(sane(raw.fat) ?? 0),
+        carb_per_100g: per(sane(raw.carb) ?? 0),
+        kcal: db.round1(totKcal),
+        source: 'muse',
+        source_detail: 'Muse 自带营养分析',
+        confidence: 1,
+        note: 'Muse 录入（自带营养）',
+        user_adjusted: false,
+      };
+      return;
+    }
+
+    // 未带营养：走三级解析
+    const it = await resolveFoodItem(name, portion).catch(() => null);
     if (!it) { failed.push(name); return; }
     resolved[i] = {
       name,
@@ -633,7 +680,7 @@ router.post('/muse/meal', express.json({ limit: '64kb' }), async (req, res) => {
       fat_per_100g: it.fat_per_100g,
       carb_per_100g: it.carb_per_100g,
       kcal: db.round1((it.kcal_per_100g * it.portion_g) / 100),
-      source: it.source === 'off' ? 'off' : 'vision', // db 层只认 off/vision
+      source: it.source === 'off' ? 'off' : 'vision', // db 层只认 off/muse/vision
       source_detail: it.source_detail,
       confidence: it.confidence,
       note: 'Muse 录入',
@@ -657,7 +704,7 @@ router.post('/muse/meal', express.json({ limit: '64kb' }), async (req, res) => {
     id,
     date,
     time,
-    items: items.map((it) => ({ name: it.name, portion_g: it.portion_g, kcal: it.kcal, source: it.source, resolved_from: it.source_detail })),
+    items: items.map((it) => ({ name: it.name, portion_g: it.portion_g, kcal: it.kcal, kcal_per_100g: it.kcal_per_100g, protein_per_100g: it.protein_per_100g, fat_per_100g: it.fat_per_100g, carb_per_100g: it.carb_per_100g, source: it.source, resolved_from: it.source_detail })),
     totals: { kcal: meal.total_kcal, protein_g: meal.total_protein, fat_g: meal.total_fat, carbs_g: meal.total_carbs },
     failed,
   });
