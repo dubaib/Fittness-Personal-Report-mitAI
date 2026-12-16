@@ -371,7 +371,20 @@ async function main() {
   check('数据接地对话有回复', r.status === 200 && r.data.ok && typeof r.data.reply === 'string' && r.data.reply.length > 10,
     JSON.stringify(r.data).slice(0, 150));
 
-  console.log('\n[Q] API 令牌系统（全生命周期）');
+  console.log('\n[Q] API 令牌系统（全生命周期 + 细粒度 scope）');
+  // 细粒度：meals-only 令牌（可录餐，写健康指标 403）
+  r = await req('POST', '/api/tokens', { name: 'e2e录餐令牌', scopes: 'meals' });
+  check('创建录餐令牌', r.status === 200 && r.data.ok && r.data.scopes === 'meals');
+  const mealsTok = r.data.token; const mealsTokId = r.data.id;
+  r = await req('POST', '/api/muse/meal', { meal_type: 'snack', items: [{ name: '米饭', portion_g: 100 }] },
+    { Cookie: '', Authorization: 'Bearer ' + mealsTok });
+  check('录餐令牌可录餐', r.status === 200 && r.data.ok, `got ${r.status}`);
+  const mealsTestMealId = r.data && r.data.id;
+  r = await req('POST', '/api/metrics/values', { date: new Date().toISOString().slice(0, 10), values: { steps: 1 } },
+    { Cookie: '', Authorization: 'Bearer ' + mealsTok });
+  check('录餐令牌写指标 403', r.status === 403, `got ${r.status}`);
+  r = await req('DELETE', `/api/tokens/${mealsTokId}`);
+  check('清理录餐令牌（连测试餐级联）', r.status === 200 && r.data.ok === true);
   r = await req('POST', '/api/tokens', { name: 'e2e读写令牌' });
   check('创建读写令牌（明文只返回一次）', r.status === 200 && r.data.ok && /^fit_/.test(r.data.token) && r.data.token.length > 30,
     JSON.stringify(r.data).slice(0, 150));
@@ -394,7 +407,10 @@ async function main() {
   check('只读令牌可读数据 200', r.status === 200, `got ${r.status}`);
   r = await req('POST', '/api/muse/meal', { meal_type: 'snack', items: [{ name: '米饭', portion_g: 100 }] },
     { Cookie: '', Authorization: 'Bearer ' + roTok });
-  check('只读令牌写操作 403', r.status === 403, `got ${r.status}`);
+  check('只读令牌录餐 403', r.status === 403, `got ${r.status}`);
+  r = await req('POST', '/api/metrics/values', { date: new Date().toISOString().slice(0, 10), values: { steps: 1 } },
+    { Cookie: '', Authorization: 'Bearer ' + roTok });
+  check('只读令牌写指标 403', r.status === 403, `got ${r.status}`);
   r = await req('DELETE', `/api/tokens/${rwId}`);
   check('吊销读写令牌', r.status === 200 && r.data.revoked === true);
   r = await req('GET', '/api/today', null, { Cookie: '', Authorization: 'Bearer ' + rwTok });

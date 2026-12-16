@@ -73,14 +73,19 @@ router.get('/chart', async (req, res) => {
 // 以下全部需要口令
 router.use(auth.requireAuth);
 
-// 写操作 scope 守卫：read 令牌只读，read_write / 主凭证可写（覆盖 POST/PATCH/DELETE）
-function requireWriteScope(req, res, next) {
-  const a = authenticate(req);
-  if (a.authed && a.method === 'api' && a.scopes !== 'read_write') {
-    return res.status(403).json({ ok: false, error: '该令牌为只读（read），写操作需要 read_write 令牌' });
-  }
-  next();
+// 写操作 scope 守卫工厂：read 令牌只读，read_write / 主凭证全权
+// requireScope('meals')=录餐改餐，requireScope('metrics')=写指标/运动，requireScope('plan')=发布计划帖
+function requireScope(needed) {
+  return (req, res, next) => {
+    const a = authenticate(req);
+    if (!auth.hasScope(a, needed)) {
+      const current = a.method === 'api' ? (a.scopes || 'read') : '主凭证';
+      return res.status(403).json({ ok: false, error: `令牌权限不足：需要 ${needed} scope（当前 ${current}）` });
+    }
+    next();
+  };
 }
+const requireWriteScope = requireScope('meals'); // 兼容旧名：录餐/改餐
 
 // 令牌管理与报告触发只认主凭证（Cookie / 主 Bearer）——API 令牌不得签发新令牌、不得触发推送
 function requireMaster(req, res, next) {
@@ -338,7 +343,7 @@ router.delete('/metrics/defs/:key', (req, res) => {
 });
 
 // 批量保存某日数值（重复保存 = 覆盖）
-router.post('/metrics/values', requireWriteScope, express.json({ limit: '64kb' }), (req, res) => {
+router.post('/metrics/values', requireScope('metrics'), express.json({ limit: '64kb' }), (req, res) => {
   const { date, values } = req.body || {};
   const d = /^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) ? String(date) : null;
   if (!d) return res.status(400).json({ ok: false, error: 'date 需为 YYYY-MM-DD' });
@@ -393,7 +398,7 @@ router.post('/exercise/photo', express.raw({ type: () => true, limit: '12mb' }),
 });
 
 // 保存某日运动详情（覆盖式）
-router.post('/exercise/log', requireWriteScope, express.json({ limit: '32kb' }), (req, res) => {
+router.post('/exercise/log', requireScope('metrics'), express.json({ limit: '32kb' }), (req, res) => {
   const b = req.body || {};
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(b.date || '')) ? String(b.date) : null;
   if (!date) return res.status(400).json({ ok: false, error: 'date 需为 YYYY-MM-DD' });
@@ -646,12 +651,12 @@ router.get('/muse', (req, res) => {
     chat_note: '回答 ≤300 字，引用具体数字，不做医疗诊断；历史报告会作为上下文注入以保持连贯',
     plan_note: 'POST /api/muse/plan {date?, title?, markdown} 发布周计划/建议帖 → 展示在网站"📋 Muse 计划"卡片；限额 10/天。建议结构：本周复盘 → 下周饮食计划 → 下周运动计划 → 健康目标跟进（引用具体数字）',
     rate_limits: { meal: '50/天', chat: '20/天', plan: '10/天', others: '与前端共用同一接口，无额外限制' },
-    tokens_note: '多 AI 协作可为每个助手签发独立 API 令牌（可命名 / scope=read 或 read_write / 独立吊销，服务端只存哈希，明文只显示一次）——管理员用主凭证 POST /api/tokens {name, scopes} 创建，GET /api/tokens 列表，DELETE /api/tokens/:id 吊销',
+    tokens_note: '多 AI 协作为每个助手签发独立 API 令牌：可命名、细粒度 scope（read=只读 / meals=录餐 / metrics=写健康指标运动 / 空格组合；read_write=超集）、独立吊销，服务端只存哈希、明文只显示一次。管理员用主凭证 POST /api/tokens {name, scopes:"read meals"} 创建，GET /api/tokens 列表，DELETE /api/tokens/:id 吊销（再 DELETE 彻底清除）。写端点所需 scope：/muse/meal 与 /meals=meals，/metrics/values 与 /exercise/log=metrics，/muse/plan=仅 read_write',
   });
 });
 
 // Muse 计划/建议帖：发布到网站展示
-router.post('/muse/plan', requireWriteScope, express.json({ limit: '32kb' }), (req, res) => {
+router.post('/muse/plan', requireScope('plan'), express.json({ limit: '32kb' }), (req, res) => {
   if (!museGate(res, 'plan', 10)) return;
   const b = req.body || {};
   try {
@@ -674,7 +679,7 @@ router.get('/muse/posts', (req, res) => {
 });
 
 // 删除计划帖（发错/清理用）
-router.delete('/muse/posts/:id', requireWriteScope, (req, res) => {
+router.delete('/muse/posts/:id', requireScope('plan'), (req, res) => {
   res.json({ ok: db.deleteMusePost(Number(req.params.id)) });
 });
 
@@ -783,7 +788,7 @@ router.post('/muse/meal', requireWriteScope, express.json({ limit: '64kb' }), as
 });
 
 // Muse 数据接地对话：基于当日数据 + 近期报告回答问题/请求建议
-router.post('/muse/chat', requireWriteScope, express.json({ limit: '16kb' }), async (req, res) => {
+router.post('/muse/chat', express.json({ limit: '16kb' }), async (req, res) => {
   if (!museGate(res, 'chat', 20)) return;
   const message = String((req.body && req.body.message) || '').trim().slice(0, 500);
   if (!message) return res.status(400).json({ ok: false, error: 'message 不能为空' });

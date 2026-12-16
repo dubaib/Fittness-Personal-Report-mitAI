@@ -62,6 +62,14 @@ function isAuthed(req) {
   return authenticate(req).authed;
 }
 
+// scope 判定：read_write 为超集；主凭证（cookie/master）全权
+function hasScope(authInfo, needed) {
+  if (!authInfo || !authInfo.authed) return false;
+  if (authInfo.method === 'cookie' || authInfo.method === 'master' || authInfo.method === 'none') return true;
+  const scopes = String(authInfo.scopes || '').split(/\s+/);
+  return scopes.includes('read_write') || scopes.includes(needed);
+}
+
 function requireAuth(req, res, next) {
   if (isAuthed(req)) return next();
   res.status(401).json({ ok: false, error: '未登录或口令无效' });
@@ -143,4 +151,4 @@ function me(req, res) {
   res.json({ ok: true, authed: isAuthed(req), needToken: !!config.accessToken });
 }
 
-module.exports = { requireAuth, requireMaster, authenticate, login, logout, me, COOKIE_NAME, isAuthed };
+module.exports = { requireAuth, requireMaster, authenticate, hasScope, login, logout, me, COOKIE_NAME, isAuthed };

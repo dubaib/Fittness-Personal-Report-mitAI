@@ -569,7 +569,13 @@ const crypto = require('node:crypto');
 function createApiToken(name, scopes = 'read_write') {
   const cleanName = String(name || '').trim().slice(0, 30);
   if (!cleanName) return null;
-  const scope = scopes === 'read' ? 'read' : 'read_write';
+  // 多 scope：空格分隔子集（read / meals / metrics），read_write 为超集
+  const SCOPES = new Set(['read', 'meals', 'metrics', 'plan']);
+  let scope = 'read_write';
+  if (scopes && scopes !== 'read_write') {
+    const parts = String(scopes).trim().toLowerCase().split(/[\s,]+/).filter((s) => SCOPES.has(s));
+    scope = parts.length ? [...new Set(parts)].sort().join(' ') : 'read';
+  }
   const plaintext = 'fit_' + crypto.randomBytes(24).toString('base64url');
   const hash = crypto.createHash('sha256').update(plaintext).digest('hex');
   const prefix = plaintext.slice(0, 10);
