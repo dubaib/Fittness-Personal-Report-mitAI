@@ -809,16 +809,17 @@ $('manualEntryBtn').addEventListener('click', () => {
   $('foodSearchInput').focus();
 });
 
-// ---------- Muse 计划卡 ----------
+// ---------- Muse 计划卡（折叠置底，展开状态记忆） ----------
 let musePosts = [];
 
 function renderMusePlan() {
   const sel = $('musePlanSelect');
   const box = $('musePlanContent');
+  const sum = $('musePlanSummaryText');
   if (!musePosts.length) {
-    sel.innerHTML = '';
     sel.classList.add('hidden');
-    box.textContent = '还没有 Muse 计划。Muse 每周日会通过协作接口发布复盘与下周计划。';
+    sum.textContent = '（暂无——Muse 每周日会通过协作接口发布复盘与下周计划）';
+    box.innerHTML = '';
     return;
   }
   sel.classList.remove('hidden');
@@ -827,6 +828,7 @@ function renderMusePlan() {
     `<option value="${p.id}">${escapeHtml(p.title)}（${p.date}）</option>`).join('');
   sel.value = prev && musePosts.some((p) => String(p.id) === prev) ? prev : String(musePosts[0].id);
   const post = musePosts.find((p) => String(p.id) === sel.value) || musePosts[0];
+  sum.textContent = `最新：${post.title}（${post.date}）`;
   // 转义后做极简 markdown：**粗体**，其余原样保留换行
   const html = escapeHtml(post.markdown).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
   box.innerHTML = html;
@@ -840,6 +842,13 @@ async function loadMusePlan() {
 }
 
 $('musePlanSelect').addEventListener('change', renderMusePlan);
+// 展开状态记忆：展开过一次后保持展开（localStorage）
+$('musePlanCard').addEventListener('toggle', () => {
+  try { localStorage.setItem('musePlanOpen', $('musePlanCard').open ? '1' : '0'); } catch { /* 隐私模式忽略 */ }
+});
+try {
+  if (localStorage.getItem('musePlanOpen') === '1') $('musePlanCard').setAttribute('open', '');
+} catch { /* localStorage 不可用忽略 */ }
 
 // ---------- 历史趋势 ----------
 async function initHistory() {

@@ -26,12 +26,6 @@
     </section>
 
     <div id="appBody" class="hidden">
-      <!-- Muse 计划 -->
-      <section class="card" id="musePlanCard">
-        <h2>📋 Muse 计划 <select id="musePlanSelect" aria-label="历史计划"></select></h2>
-        <div id="musePlanContent" class="muse-plan-content muted">加载中…</div>
-      </section>
-
       <!-- 拍照上传 -->
       <section class="card">
         <div class="camera-box" id="cameraBox">
@@ -134,10 +128,20 @@
         <div id="historyDay"></div>
       </section>
 
+      <!-- Muse 计划（折叠置底） -->
+      <details class="card" id="musePlanCard">
+        <summary>📋 Muse 计划 <span id="musePlanSummaryText" class="muted small"></span></summary>
+        <div class="row">
+          <select id="musePlanSelect" aria-label="历史计划"></select>
+        </div>
+        <div id="musePlanContent" class="muse-plan-content muted"></div>
+      </details>
+
+      <p class="disclaimer">
       <p class="disclaimer">热量由 AI 视觉估算（±20&ndash;30%），仅供参考，不构成医疗建议。</p>
     </div>
   </main>
 
-  <script src="app.js?v=15"></script>
+  <script src="app.js?v=17"></script>
 </body>
 </html>

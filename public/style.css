@@ -368,4 +368,7 @@ button.secondary {
 
 .muse-plan-content { white-space: pre-wrap; font-size: 14px; line-height: 1.75; }
 #musePlanSelect { max-width: 55%; font-size: 13px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--muted); }
+#musePlanCard { padding-top: 10px; }
+#musePlanCard summary { cursor: pointer; color: var(--text); font-weight: 700; font-size: 15px; user-select: none; }
+#musePlanCard .row { margin: 10px 0; }
 .disclaimer { font-size: 12px; color: var(--muted); text-align: center; padding: 6px 0 20px; }
